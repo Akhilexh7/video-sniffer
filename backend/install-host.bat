@@ -6,36 +6,63 @@ echo   UNV Downloader Local Backend Host Installer
 echo ===================================================
 echo.
 
-:: Get current directory path with escaped backslashes for JSON
+set "HOST_NAME=com.unvdownloader.backend"
 set "CURR_DIR=%~dp0"
+set "EXT_ID=%~1"
+
+if not defined EXT_ID (
+  echo Open chrome://extensions in Chrome, copy the extension ID,
+  echo then run this script again as:
+  echo   install-host.bat <extension-id>
+  echo.
+  set /p "EXT_ID=Paste your extension ID here and press Enter: "
+)
+
+if not defined EXT_ID (
+  echo.
+  echo ERROR: No extension ID provided.
+  echo The native messaging host must match the exact extension ID.
+  echo.
+  pause
+  exit /b 1
+)
+
+set "EXT_ID=!EXT_ID: =!"
+set "EXT_ID=!EXT_ID:chrome-extension://=!"
+set "EXT_ID=!EXT_ID:/=!"
+
+if not defined EXT_ID (
+  echo.
+  echo ERROR: The extension ID was empty after cleaning the value.
+  echo.
+  pause
+  exit /b 1
+)
+
+:: Escape backslashes for JSON
 set "CURR_DIR=!CURR_DIR:\=\\!"
 
-:: Generate com.unvdownloader.backend.json with absolute path for "path"
-:: Allowed origins is set to our fixed extension ID: hpefpmdhljhjkblbcfmgidnoibdkjnlh
 (
-echo {
-echo   "name": "com.unvdownloader.backend",
-echo   "description": "UNV Downloader Local Backend Host",
-echo   "path": "!CURR_DIR!run-backend.bat",
-echo   "type": "stdio",
-echo   "allowed_origins": [
-echo     "chrome-extension://hpefpmdhljhjkblbcfmgidnoibdkjnlh/"
-echo   ]
-echo }
+  echo {
+  echo   "name": "!HOST_NAME!",
+  echo   "description": "UNV Downloader Local Backend Host",
+  echo   "path": "!CURR_DIR!run-backend.bat",
+  echo   "type": "stdio",
+  echo   "allowed_origins": [
+  echo     "chrome-extension://!EXT_ID!/"
+  echo   ]
+  echo }
 ) > "%~dp0com.unvdownloader.backend.json"
 
-:: Write registry key to HKCU so it doesn't require admin privileges
-reg add "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.unvdownloader.backend" /ve /d "%~dp0com.unvdownloader.backend.json" /f
+reg add "HKCU\Software\Google\Chrome\NativeMessagingHosts\!HOST_NAME!" /ve /d "%~dp0com.unvdownloader.backend.json" /f
+reg add "HKCU\Software\Microsoft\Edge\NativeMessagingHosts\!HOST_NAME!" /ve /d "%~dp0com.unvdownloader.backend.json" /f
 
 echo.
 echo ===================================================
 echo   Native Messaging Host registered successfully!
-echo   Fixed Extension ID: hpefpmdhljhjkblbcfmgidnoibdkjnlh
-echo.
-echo   NOTE: Please remove the old version of the
-echo   extension from chrome://extensions and reload
-echo   this folder as an unpacked extension again to
-echo   activate the new fixed ID!
+echo   Extension ID: !EXT_ID!
 echo ===================================================
+echo.
+echo Restart Chrome/Edge, reload the unpacked extension, and try again.
 echo.
 pause

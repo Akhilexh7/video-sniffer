@@ -13,6 +13,7 @@ const https = require('https');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+let backendServer = null;
 
 app.use(cors());
 app.use(express.json());
@@ -508,20 +509,35 @@ app.post('/api/download-spotify-track', async (req, res) => {
 });
 
 
+function startServer(logSuffix = '') {
+    if (backendServer) {
+        return;
+    }
+
+    backendServer = app.listen(PORT, () => {
+        console.log(`Local YouTube Downloader Backend running on port ${PORT}${logSuffix}`);
+    });
+
+    backendServer.on('error', (err) => {
+        if (err.code === 'EADDRINUSE') {
+            console.warn(`[Backend] Port ${PORT} is already in use. Another backend instance may already be running.`);
+            console.warn('[Backend] Keeping the native host alive so Chrome can reuse the existing backend.');
+            return;
+        }
+        console.error('[Backend] Failed to start server:', err.message);
+        process.exit(1);
+    });
+}
+
 // Initialize yt-dlp then start server
 ensureYtdlp()
     .then((binPath) => {
-        app.listen(PORT, () => {
-            console.log(`Local YouTube Downloader Backend running on port ${PORT}`);
-            console.log(`Ready and using local yt-dlp at: ${binPath}`);
-        });
+        startServer(`; Ready and using local yt-dlp at: ${binPath}`);
     })
     .catch((err) => {
         console.error(`[Backend] Failed to auto-download yt-dlp:`, err.message);
         console.log(`[Backend] Falling back to system PATH command 'yt-dlp'.`);
-        app.listen(PORT, () => {
-            console.log(`Local YouTube Downloader Backend running on port ${PORT} (using system 'yt-dlp')`);
-        });
+        startServer(' (using system \'yt-dlp\')');
     });
 
 // Native Messaging Host handler: keep process alive and exit when stdin closes.

@@ -1368,7 +1368,7 @@ function handleToggleBackend() {
     
     chrome.runtime.sendMessage({ action }, (res) => {
       if (res && !res.success && res.error) {
-        showCustomAlert(`Failed to configure backend: ${res.error}\n\nPlease double-click "install-host.bat" inside the "extension/backend" folder to register the messaging host.`);
+        showCustomAlert(`Failed to configure backend: ${res.error}\n\nPlease double-click "install-host.bat" inside the "backend" folder, enter your current extension ID from chrome://extensions, then reload the extension.`);
       }
       setTimeout(updateBackendStatusUI, 500);
     });
