@@ -19,7 +19,7 @@ export function remuxMp4AndM4a(videoBuffer, audioBuffer) {
     if (!video || !audio) {
       throw new Error("Cannot merge fragmented MP4 streams: one stream is missing an initialization segment or media fragments.");
     }
-    return remuxFragmentedMp4(video.init, audio.init, video.segments, audio.segments);
+    return remuxFragmentedMp4(video.init, audio.init, video.segments, audio.segments, video.offsets, audio.offsets);
   }
   
   const videoFtypInfo = getBoxOffsetAndSize(videoBuffer, 'ftyp');
@@ -243,13 +243,23 @@ function splitFragmentedMp4(buffer) {
   if (firstMoof < 1) return null;
   const init = buffer.slice(0, boxes[firstMoof].offset);
   const segments = [];
+  const offsets = [];
   for (let i = firstMoof; i < boxes.length;) {
     if (boxes[i].type !== 'moof') { i++; continue; }
+    // A media segment is a moof followed by its mdat box(es).  Index boxes such as
+    // sidx/mfra describe the original file layout and would be wrong after
+    // merging, so they are left out.
     const start = boxes[i].offset;
-    while (++i < boxes.length && boxes[i].type !== 'moof') {}
-    segments.push(buffer.slice(start, i < boxes.length ? boxes[i].offset : buffer.byteLength));
+    let end = boxes[i].offset + boxes[i].size;
+    while (++i < boxes.length && boxes[i].type !== 'moof') {
+      if (boxes[i].type === 'mdat' && boxes[i].offset === end) {
+        end = boxes[i].offset + boxes[i].size;
+      }
+    }
+    segments.push(buffer.slice(start, end));
+    offsets.push(start);
   }
-  return segments.length ? { init, segments } : null;
+  return segments.length ? { init, segments, offsets } : null;
 }
 
 function getBoxOffsetAndSize(buffer, path) {
@@ -393,7 +403,10 @@ function upgradeStcoToCo64IfNeeded(trakBuffer, shift) {
   return newTrakBuffer;
 }
 
-export function remuxFragmentedMp4(videoInit, audioInit, videoSegments, audioSegments) {
+// videoOffsets / audioOffsets (optional): where each segment started in its
+// original file.  Needed to fix fragments whose tfhd carries an absolute
+// base_data_offset, which would otherwise point at the wrong bytes.
+export function remuxFragmentedMp4(videoInit, audioInit, videoSegments, audioSegments, videoOffsets = null, audioOffsets = null) {
   console.log("[Muxer] Starting fragmented MP4 box-level remuxing...");
 
   const videoFtypInfo = getBoxOffsetAndSize(videoInit, 'ftyp');
@@ -522,27 +535,78 @@ export function remuxFragmentedMp4(videoInit, audioInit, videoSegments, audioSeg
     writeOffset += mvexBox.length;
   }
 
-  console.log("[Muxer] Merged init segment created. Rewriting track IDs in audio media segments...");
-  const processedAudioSegments = audioSegments.map((segBuffer) => {
-    // Copy the buffer to avoid modifying in-memory segment cache
-    const copyBuffer = segBuffer.slice(0);
-    rewriteTfhdTrackId(copyBuffer, 2);
-    return copyBuffer;
-  });
-
-  console.log("[Muxer] Combining and interleaving all fMP4 components...");
+  console.log("[Muxer] Merged init segment created. Interleaving segments and rewriting audio track IDs...");
   const finalBuffers = [mergedInitBuffer];
-  const maxLen = Math.max(videoSegments.length, processedAudioSegments.length);
+  let position = mergedInitBuffer.byteLength;
+
+  // Copies a segment (so cached input buffers are not modified), sets its track
+  // id and moves any absolute base_data_offset to the segment's new position.
+  const placeSegment = (segBuffer, trackId, originalOffset) => {
+    const copyBuffer = segBuffer.slice(0);
+    const shift = typeof originalOffset === "number" ? position - originalOffset : 0;
+    rewriteTfhd(copyBuffer, trackId, shift);
+    finalBuffers.push(copyBuffer);
+    position += copyBuffer.byteLength;
+  };
+
+  const maxLen = Math.max(videoSegments.length, audioSegments.length);
   for (let i = 0; i < maxLen; i++) {
     if (i < videoSegments.length) {
-      finalBuffers.push(videoSegments[i]);
+      placeSegment(videoSegments[i], null, videoOffsets ? videoOffsets[i] : null);
     }
-    if (i < processedAudioSegments.length) {
-      finalBuffers.push(processedAudioSegments[i]);
+    if (i < audioSegments.length) {
+      placeSegment(audioSegments[i], 2, audioOffsets ? audioOffsets[i] : null);
     }
   }
 
   return new Blob(finalBuffers, { type: "video/mp4" });
+}
+
+// Walks every moof/traf/tfhd in `buffer`.  Sets track_ID when `trackId` is
+// given, and adds `offsetShift` to base_data_offset when the tfhd has one
+// (flag 0x000001).  Fragments using default-base-is-moof need no shift.
+function rewriteTfhd(buffer, trackId, offsetShift) {
+  const view = new DataView(buffer);
+  const len = buffer.byteLength;
+  const readSize = (at, limit) => {
+    const size = view.getUint32(at);
+    if (size === 1 && at + 16 <= limit) return { size: view.getUint32(at + 8) * 0x100000000 + view.getUint32(at + 12), header: 16 };
+    return { size: size === 0 ? limit - at : size, header: 8 };
+  };
+  const typeAt = (at) => String.fromCharCode(view.getUint8(at + 4), view.getUint8(at + 5), view.getUint8(at + 6), view.getUint8(at + 7));
+
+  for (let offset = 0; offset + 8 <= len;) {
+    const box = readSize(offset, len);
+    if (box.size < 8) break;
+    if (typeAt(offset) === "moof") {
+      const moofEnd = Math.min(len, offset + box.size);
+      for (let sub = offset + box.header; sub + 8 <= moofEnd;) {
+        const subBox = readSize(sub, moofEnd);
+        if (subBox.size < 8) break;
+        if (typeAt(sub) === "traf") {
+          const trafEnd = Math.min(moofEnd, sub + subBox.size);
+          for (let t = sub + subBox.header; t + 8 <= trafEnd;) {
+            const tBox = readSize(t, trafEnd);
+            if (tBox.size < 8) break;
+            if (typeAt(t) === "tfhd" && t + 16 <= trafEnd) {
+              const flags = view.getUint32(t + 8) & 0xffffff;
+              if (trackId) view.setUint32(t + 12, trackId);
+              if ((flags & 0x1) && offsetShift && t + 24 <= trafEnd) {
+                const oldBase = view.getUint32(t + 16) * 0x100000000 + view.getUint32(t + 20);
+                const newBase = Math.max(0, oldBase + offsetShift);
+                view.setUint32(t + 16, Math.floor(newBase / 0x100000000));
+                view.setUint32(t + 20, newBase % 0x100000000);
+              }
+              break;
+            }
+            t += tBox.size;
+          }
+        }
+        sub += subBox.size;
+      }
+    }
+    offset += box.size;
+  }
 }
 
 function rewriteTfhdTrackId(buffer, targetTrackId) {

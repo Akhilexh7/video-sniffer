@@ -13,10 +13,22 @@ export class SpotifyDownloader {
     this.cancelled = true;
   }
 
+  async getBackendBaseUrl() {
+    let baseUrl = "http://localhost:3000";
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+      try {
+        const data = await chrome.storage.local.get({ backendUrl: "http://localhost:3000" });
+        if (data && data.backendUrl) baseUrl = data.backendUrl;
+      } catch (e) {}
+    }
+    return baseUrl.replace(/\/+$/, "");
+  }
+
   async start() {
-    console.log(`[SpotifyDownloader] Attempting to download via local backend: ${this.spotifyUrl} with quality: ${this.quality}`);
+    const backendBaseUrl = await this.getBackendBaseUrl();
+    console.log(`[SpotifyDownloader] Attempting to download via local backend (${backendBaseUrl}): ${this.spotifyUrl} with quality: ${this.quality}`);
     
-    const response = await fetch('http://localhost:3000/api/download-spotify-track', {
+    const response = await fetch(`${backendBaseUrl}/api/download-spotify-track`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
@@ -41,7 +53,7 @@ export class SpotifyDownloader {
     
     // Poll progress
     let finished = false;
-    let finalStreamUrl = `http://localhost:3000${data.streamUrl}`;
+    let finalStreamUrl = `${backendBaseUrl}${data.streamUrl}`;
     
     while (!finished) {
       if (this.cancelled) {
@@ -49,7 +61,7 @@ export class SpotifyDownloader {
       }
       
       // Poll progress endpoint
-      const progRes = await fetch(`http://localhost:3000/api/progress/${encodeURIComponent(data.fileName)}`);
+      const progRes = await fetch(`${backendBaseUrl}/api/progress/${encodeURIComponent(data.fileName)}`);
       if (progRes.ok) {
         const progData = await progRes.json();
         const progressVal = typeof progData === 'object' && progData.hasOwnProperty('percentage')

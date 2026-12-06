@@ -1,6 +1,57 @@
 import { parseM3U8 } from './hls-parser.js';
+import { probeMp4Tracks, decodeEfgHints, stripRangeParams, findBestAudio, scoreAudioMatch } from './media-probe.js';
+import { matchCardsToPageVideos } from './reel-matcher.js';
 
-const MIN_DIRECT_MEDIA_SIZE = 1 * 1024 * 1024; // 1MB — filters out small media files, tracking assets, and ad clips
+const DEFAULT_MIN_DIRECT_MEDIA_SIZE = 1 * 1024 * 1024; // 1MB — filters out small media files, tracking assets, and ad clips
+const extensionSettings = {
+  minMediaSizeBytes: DEFAULT_MIN_DIRECT_MEDIA_SIZE,
+  filterAdClips: true,
+  showBadgeCount: true,
+  backendUrl: "http://localhost:3000"
+};
+
+function getBackendBaseUrl() {
+  return (extensionSettings.backendUrl || "http://localhost:3000").replace(/\/+$/, "");
+}
+
+if (chrome.storage && chrome.storage.local) {
+  chrome.storage.local.get({
+    minMediaSizeBytes: DEFAULT_MIN_DIRECT_MEDIA_SIZE,
+    filterAdClips: true,
+    showBadgeCount: true,
+    backendUrl: "http://localhost:3000"
+  }, (data) => {
+    extensionSettings.minMediaSizeBytes = typeof data.minMediaSizeBytes === "number" ? data.minMediaSizeBytes : DEFAULT_MIN_DIRECT_MEDIA_SIZE;
+    extensionSettings.filterAdClips = data.filterAdClips !== false;
+    extensionSettings.showBadgeCount = data.showBadgeCount !== false;
+    extensionSettings.backendUrl = data.backendUrl || "http://localhost:3000";
+  });
+
+  if (chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      if (changes.minMediaSizeBytes) {
+        const val = changes.minMediaSizeBytes.newValue;
+        extensionSettings.minMediaSizeBytes = typeof val === "number" ? val : DEFAULT_MIN_DIRECT_MEDIA_SIZE;
+      }
+      if (changes.filterAdClips) {
+        extensionSettings.filterAdClips = changes.filterAdClips.newValue !== false;
+      }
+      if (changes.showBadgeCount) {
+        extensionSettings.showBadgeCount = changes.showBadgeCount.newValue !== false;
+        for (const tId of tabVideoRegistry.keys()) {
+          updateBadgeCount(tId);
+        }
+      }
+      if (changes.backendUrl) {
+        extensionSettings.backendUrl = changes.backendUrl.newValue || "http://localhost:3000";
+      }
+    });
+  }
+}
+const MP4_LIKE_TYPES = new Set(["mp4", "m4a", "m4v", "x-m4v", "mov", "quicktime", "3gp", "3gpp"]);
+const AUDIO_PAIR_TTL_URL_ONLY = 30 * 1000;     // audio matched only by URL similarity: must be recent
+const AUDIO_PAIR_TTL_VERIFIED = 10 * 60 * 1000; // audio with asset id / duration: keep longer
 
 const YOUTUBE_ITAGS = {
   18: { resolution: "360p (MP4)", type: "mp4", title: "YouTube Video (with Audio)", hasAudio: true, hasVideo: true },
@@ -197,7 +248,138 @@ chrome.runtime.onSuspend.addListener(() => {
 const activeDownloads = {};
 
 let creatingOffscreen; // Global promise for offscreen lifecycle
-const tabRecentAudios = {}; // tabId -> Array of { url, contentType, timestamp }
+const tabRecentAudios = {}; // tabId -> Array of { url, contentType, timestamp, assetId, durationSec, sizeBytes }
+
+// ---------------------------------------------------------------------------
+// Separate audio/video stream detection (DASH sites: Instagram, Facebook, Reddit...)
+// ---------------------------------------------------------------------------
+// These sites play picture and sound from two different MP4 files, often both
+// labelled "video/mp4".  We read each stream's MP4 header once to learn what it
+// holds, keep the audio-only ones aside, and attach them to the matching
+// video-only stream so the download can be merged with sound.
+
+const trackProbeCache = new Map(); // normalized url -> Promise<trackInfo>
+const TRACK_PROBE_CACHE_LIMIT = 300;
+
+function getTrackInfo(url) {
+  const key = stripRangeParams(url);
+  if (trackProbeCache.has(key)) return trackProbeCache.get(key);
+
+  const hints = decodeEfgHints(key);
+  const promise = probeMp4Tracks(key)
+    .catch((err) => {
+      console.warn(`[Tracks] Could not inspect stream header (${err.message}): ${key}`);
+      return { kind: null, hasVideo: false, hasAudio: false, durationSec: null, totalSize: null };
+    })
+    .then((info) => {
+      const merged = { ...info, assetId: null };
+      if (hints) {
+        if (!merged.kind && hints.kind) merged.kind = hints.kind;
+        merged.assetId = hints.assetId || null;
+        if (!merged.durationSec && hints.durationSec) merged.durationSec = hints.durationSec;
+      }
+      console.log(`[Tracks] ${merged.kind || "unknown"} stream (duration: ${merged.durationSec ? merged.durationSec.toFixed(2) + "s" : "?"}, asset: ${merged.assetId || "-"}): ${key}`);
+      return merged;
+    });
+
+  trackProbeCache.set(key, promise);
+  if (trackProbeCache.size > TRACK_PROBE_CACHE_LIMIT) {
+    trackProbeCache.delete(trackProbeCache.keys().next().value);
+  }
+  return promise;
+}
+
+function isMetaCdnUrl(url) {
+  return /cdninstagram\.com|fbcdn\.net/i.test(url || "");
+}
+
+function isPairableVideo(video) {
+  if (!video || !video.url) return false;
+  if (["youtube", "youtube_stream", "hls", "dash", "ytdlp", "spotify", "vimeo"].includes(video.type)) return false;
+  if (video.itag || /googlevideo\.com|youtube\.com/i.test(video.url)) return false;
+  return true;
+}
+
+function needsTrackCheck(video) {
+  if (video._trackChecked || !isPairableVideo(video)) return false;
+  // Files already known to carry both tracks are still checked: the header
+  // gives their exact duration, which the popup uses to spot the playing reel.
+  const type = String(video.type || "").toLowerCase();
+  return MP4_LIKE_TYPES.has(type) || /\.(mp4|m4a|m4v|mov)(?:$|[?#])/i.test(video.url);
+}
+
+function pruneRecentAudios(tabId) {
+  const now = Date.now();
+  const list = (tabRecentAudios[tabId] || []).filter((a) => {
+    const ttl = (a.assetId || a.durationSec) ? AUDIO_PAIR_TTL_VERIFIED : AUDIO_PAIR_TTL_URL_ONLY;
+    return now - a.timestamp < ttl;
+  });
+  tabRecentAudios[tabId] = list;
+  return list;
+}
+
+function applyAudioPairing(video, audio) {
+  video.audioUrl = audio.url;
+  video.audioPairing = audio.assetId && video.assetId ? "asset" : (audio.durationSec && video.durationSec ? "duration" : "url");
+  video.title = `${String(video.title || "Video").replace(/ \+ Audio$/, "")} + Audio`;
+}
+
+function findAudioForVideo(tabId, video) {
+  const audios = pruneRecentAudios(tabId);
+  if (audios.length === 0) return null;
+  // URL-only matching (no asset id, no duration) is the old heuristic: allowed for
+  // generic sites, but never on Meta CDNs where every stream shares one host.
+  const match = findBestAudio(video, audios, { allowUrlOnly: !isMetaCdnUrl(video.url) });
+  return match ? match.audio : null;
+}
+
+// Called whenever an audio-only stream is seen: attaches it to any already
+// registered video-only card that it belongs to.
+function attachAudioToRegisteredVideos(tabId, audio) {
+  const list = tabVideoRegistry.get(tabId) || [];
+  let changed = false;
+  list.forEach((v) => {
+    if (!isPairableVideo(v) || v.audioUrl || v.hasAudio === true) return;
+    const allowUrlOnly = v.hasAudio === false && !isMetaCdnUrl(v.url);
+    if (scoreAudioMatch(v, audio, { allowUrlOnly }) >= 0) {
+      applyAudioPairing(v, audio);
+      changed = true;
+      console.log(`[Tracks] Attached audio stream to video card. Video: ${v.url} Audio: ${audio.url}`);
+    }
+  });
+
+  // A stream that turned out to be audio must not stay listed as a video card.
+  const filtered = list.filter((v) => !v.url || stripRangeParams(v.url) !== audio.url);
+  if (filtered.length !== list.length) {
+    tabVideoRegistry.set(tabId, filtered);
+    changed = true;
+  }
+
+  if (changed) {
+    updateBadgeCount(tabId);
+    persistDebounced();
+    chrome.runtime.sendMessage({ action: "video_registry_updated", tabId }).catch(() => {});
+  }
+}
+
+function rememberAudioTrack(tabId, entry) {
+  if (!tabRecentAudios[tabId]) tabRecentAudios[tabId] = [];
+  const list = tabRecentAudios[tabId];
+  let stored = list.find((a) => a.url === entry.url);
+  if (stored) {
+    stored.timestamp = Date.now();
+    if (!stored.assetId && entry.assetId) stored.assetId = entry.assetId;
+    if (!stored.durationSec && entry.durationSec) stored.durationSec = entry.durationSec;
+    if (!stored.sizeBytes && entry.sizeBytes) stored.sizeBytes = entry.sizeBytes;
+  } else {
+    stored = { timestamp: Date.now(), ...entry };
+    list.push(stored);
+    if (list.length > 30) list.shift();
+    console.log(`[Detector] Logged audio stream for tab ${tabId}: ${entry.url}`);
+  }
+  attachAudioToRegisteredVideos(tabId, stored);
+  return stored;
+}
 
 console.log("[Detector] Service Worker initialized.");
 
@@ -521,20 +703,22 @@ chrome.webRequest.onHeadersReceived.addListener(
       return;
     }
 
-    // Filter out obvious preview/teaser/ad video keywords
-    const urlLower = url.toLowerCase();
-    if (
-      urlLower.includes("preview") || 
-      urlLower.includes("teaser") || 
-      urlLower.includes("/ad/") || 
-      urlLower.includes("/ads/") || 
-      urlLower.includes("advertisement") ||
-      urlLower.includes("promo") || 
-      urlLower.includes("thumbnail") || 
-      urlLower.includes("intro") || 
-      urlLower.includes("outro")
-    ) {
-      return;
+    // Filter out obvious preview/teaser/ad video keywords when enabled
+    if (extensionSettings.filterAdClips) {
+      const urlLower = url.toLowerCase();
+      if (
+        urlLower.includes("preview") || 
+        urlLower.includes("teaser") || 
+        urlLower.includes("/ad/") || 
+        urlLower.includes("/ads/") || 
+        urlLower.includes("advertisement") ||
+        urlLower.includes("promo") || 
+        urlLower.includes("thumbnail") || 
+        urlLower.includes("intro") || 
+        urlLower.includes("outro")
+      ) {
+        return;
+      }
     }
 
     const contentTypeHeader = responseHeaders.find(
@@ -560,19 +744,23 @@ chrome.webRequest.onHeadersReceived.addListener(
       // Intercept audio content types for video/audio pairing
       const cleanUrl = url.split('?')[0].split('#')[0].toLowerCase();
       if (contentType.startsWith("audio/") || cleanUrlEndsWith(url, ".m4a") || cleanUrlEndsWith(url, ".aac") || cleanUrlEndsWith(url, ".mp3")) {
-        if (!tabRecentAudios[tabId]) {
-          tabRecentAudios[tabId] = [];
-        }
-        if (!tabRecentAudios[tabId].some(a => a.url === url)) {
-          tabRecentAudios[tabId].push({
-            url: url,
-            contentType: contentType,
-            timestamp: Date.now()
+        // Store the whole-file URL (without byte-range params), otherwise the
+        // merge step would only download one small slice of the audio.
+        const audioUrl = normalizeRangedMediaUrl(url);
+        const hints = decodeEfgHints(audioUrl);
+        const stored = rememberAudioTrack(tabId, {
+          url: audioUrl,
+          contentType: contentType,
+          assetId: hints && hints.assetId ? hints.assetId : null,
+          durationSec: hints && hints.durationSec ? hints.durationSec : null
+        });
+        const isMp4Audio = contentType.includes("mp4") || contentType.includes("m4a") || cleanUrlEndsWith(url, ".m4a");
+        if (isMp4Audio && !stored.durationSec) {
+          getTrackInfo(audioUrl).then((info) => {
+            if (info.durationSec || info.assetId) {
+              rememberAudioTrack(tabId, { url: audioUrl, assetId: info.assetId, durationSec: info.durationSec, sizeBytes: info.totalSize });
+            }
           });
-          if (tabRecentAudios[tabId].length > 10) {
-            tabRecentAudios[tabId].shift();
-          }
-          console.log(`[Detector] Logged recent audio for tab ${tabId}: ${url}`);
         }
         return;
       }
@@ -595,6 +783,7 @@ chrome.webRequest.onHeadersReceived.addListener(
         (h) => h.name.toLowerCase() === "content-length"
       );
       let sizeBytes = null;
+      let smallTrackCandidate = false;
       if (contentRangeInfo && contentRangeInfo.total) {
         sizeBytes = contentRangeInfo.total;
       }
@@ -605,14 +794,21 @@ chrome.webRequest.onHeadersReceived.addListener(
         }
         const comparableSize = sizeBytes || size;
         if (comparableSize !== null && !isNaN(comparableSize)) {
-          if (comparableSize < MIN_DIRECT_MEDIA_SIZE) {
-            console.log(`[Detector] Skipping small network media (${comparableSize} bytes): ${url}`);
-            return;
+          if (comparableSize < extensionSettings.minMediaSizeBytes) {
+            // DASH sites fetch each stream in small byte-range slices, and the
+            // audio stream of a short clip is often under 1MB in total.  Keep
+            // such responses long enough to check whether they are audio tracks.
+            const mayBeSplitTrack = isPartialMedia || /[?&]efg=/.test(url) || /audio/i.test(cleanUrl);
+            if (!mayBeSplitTrack) {
+              console.log(`[Detector] Skipping small network media (${comparableSize} bytes): ${url}`);
+              return;
+            }
+            smallTrackCandidate = true;
           }
           if (!sizeBytes) {
             sizeBytes = comparableSize;
           }
-        } else {
+        } else if (extensionSettings.filterAdClips) {
           // If size is completely unknown, filter out obvious ad/promo/loop keywords
           const lowerUrl = url.toLowerCase();
           if (lowerUrl.includes("ad") || lowerUrl.includes("promo") || lowerUrl.includes("loop") || lowerUrl.includes("badge") || lowerUrl.includes("icon") || lowerUrl.includes("/ad/")) {
@@ -677,47 +873,10 @@ chrome.webRequest.onHeadersReceived.addListener(
           if (bs) bytestartVal = parseInt(bs, 10);
         } catch (e) {}
 
-        /* --- Instagram audio stream detection (disabled) ---
-        // Instagram serves video and audio as separate video/mp4 CDN streams.
-        // The audio stream has a DIFFERENT URL path from the video stream.
-        // Detect it by checking if a differently-pathed Instagram CDN video/mp4 is
-        // significantly smaller than an already-registered video on this tab.
-        const isInstagramCdn = url.includes("cdninstagram.com") && (url.includes("bytestart=") || url.includes("byteend="));
-        if (isInstagramCdn && mediaType === "mp4") {
-          const registeredList = tabVideoRegistry.get(tabId) || [];
-          const existingInstaVideo = registeredList.find(v =>
-            v.url && v.url.includes("cdninstagram.com") && !v.audioUrl
-          );
-          if (existingInstaVideo) {
-            // Compare URL paths — if they differ, the new one is likely the audio track
-            let existingPath = "";
-            let newPath = "";
-            try { existingPath = new URL(existingInstaVideo.url).pathname; } catch (e) {}
-            try { newPath = new URL(normalizedMediaUrl).pathname; } catch (e) {}
-            const isDifferentStream = existingPath && newPath && existingPath !== newPath;
-            // Accept it as audio if it's a different path (audio track) or noticeably smaller
-            const newSize = sizeBytes || 0;
-            const existingSize = existingInstaVideo.sizeBytes || 0;
-            const isSmallerStream = existingSize > 0 && newSize > 0 && newSize < existingSize * 0.6;
-            if (isDifferentStream || isSmallerStream) {
-              console.log(`[Detector] Instagram CDN stream looks like audio track (different path or smaller). Storing for pairing. Video: ${existingInstaVideo.url}, Audio: ${normalizedMediaUrl}`);
-              if (!tabRecentAudios[tabId]) tabRecentAudios[tabId] = [];
-              if (!tabRecentAudios[tabId].some(a => a.url === normalizedMediaUrl)) {
-                tabRecentAudios[tabId].push({ url: normalizedMediaUrl, contentType: "video/mp4", timestamp: Date.now() });
-              }
-              // Immediately pair with the existing registered video
-              if (!existingInstaVideo.audioUrl) {
-                existingInstaVideo.audioUrl = normalizedMediaUrl;
-                existingInstaVideo.title = (existingInstaVideo.title || "Video").replace(" + Audio", "") + " + Audio";
-                persistDebounced();
-                chrome.runtime.sendMessage({ action: "video_registry_updated", tabId: tabId }).catch(() => {});
-                console.log(`[Detector] Paired existing Instagram video with audio stream.`);
-              }
-              return; // Don't register as a separate video entry
-            }
-          }
+        // Small responses are only kept to check whether they are audio tracks.
+        if (smallTrackCandidate && !MP4_LIKE_TYPES.has(mediaType)) {
+          return;
         }
-        --- End Instagram audio detection --- */
 
         registerVideo(tabId, {
           url: normalizedMediaUrl,
@@ -726,7 +885,8 @@ chrome.webRequest.onHeadersReceived.addListener(
           resolution: mediaType === "hls" || mediaType === "dash" ? "Auto" : "Direct",
           title: mediaTitle,
           sizeBytes,
-          bytestart: bytestartVal
+          bytestart: bytestartVal,
+          _smallCandidate: smallTrackCandidate || undefined
         });
       }
     }
@@ -805,6 +965,7 @@ function parseContentRange(value) {
 
 function isPlayableDetectedVideo(video) {
   if (!video) return false;
+  if (video.hasAudio === false && !video.audioUrl) return false;
   return !!video.url || video.type === "youtube" || video.type === "hls" || video.type === "dash";
 }
 
@@ -861,10 +1022,9 @@ function registerVideo(tabId, video) {
     tabVideoRegistry.set(tabId, []);
   }
 
-  // Instagram's Media panel entries are downloaded directly.  CDN responses
-  // must not be paired heuristically into a separate-audio merge job.
-  if (video.url && video.url.includes("cdninstagram.com")) {
-    delete video.audioUrl;
+  if (video.url && !video.assetId) {
+    const hints = decodeEfgHints(video.url);
+    if (hints && hints.assetId) video.assetId = hints.assetId;
   }
 
   if (video.bytestart === undefined && video.url) {
@@ -875,60 +1035,52 @@ function registerVideo(tabId, video) {
     } catch (e) {}
   }
 
-  // Attempt to pair video with recently intercepted audio track
-  if (video.type !== "youtube" && video.type !== "hls" && video.type !== "dash" && !video.audioUrl && video.url) {
-    const recentAudios = tabRecentAudios[tabId] || [];
-    const now = Date.now();
-    const activeAudios = recentAudios.filter(a => now - a.timestamp < 30000);
-    tabRecentAudios[tabId] = activeAudios; // keep registry pruned
-    
-    const isInstagramVideo = video.url && video.url.includes("cdninstagram.com");
-
-    if (activeAudios.length > 0 && !isInstagramVideo) {
-      let bestAudioUrl = null;
-      let highestScore = -1;
-      
-      activeAudios.forEach((audio) => {
-        let score = calculateUrlSimilarity(video.url, audio.url);
-        // For Instagram CDN, same-origin streams with different paths are still valid audio pairs
-        if (score < 1 && isInstagramVideo && audio.url.includes("cdninstagram.com")) {
-          // Give a minimum score so they can be paired even with different paths
-          score = 1;
-        }
-        if (score > highestScore) {
-          highestScore = score;
-          bestAudioUrl = audio.url;
-        }
-      });
-      
-      if (bestAudioUrl && highestScore >= 1) {
-        video.audioUrl = bestAudioUrl;
-        video.title = `${video.title || "Video"} + Audio`;
-        console.log(`[Detector] Paired direct video-only link with audio track. Score: ${highestScore}. Video: ${video.url}, Audio: ${bestAudioUrl}`);
+  // Look inside MP4 streams once to learn whether they carry picture, sound or
+  // both.  Audio-only streams are kept aside for merging instead of becoming
+  // a (silent-looking) video card; video-only streams get their audio attached.
+  if (needsTrackCheck(video)) {
+    video._trackChecked = true;
+    getTrackInfo(video.url).then((info) => {
+      if (info.totalSize && (!video.sizeBytes || info.totalSize > video.sizeBytes)) {
+        video.sizeBytes = info.totalSize;
       }
-    }
+      if (info.assetId && !video.assetId) video.assetId = info.assetId;
+      if (info.durationSec) video.durationSec = info.durationSec;
 
-    // Instagram-specific: if this new video could be the AUDIO stream for an already-registered
-    // Instagram video (audio arrives as a standalone video/mp4 before the real video), pair them.
-    if (!isInstagramVideo && !video.audioUrl) {
-      const registeredList = tabVideoRegistry.get(tabId) || [];
-      const existingLarger = registeredList.find(v =>
-        v.url &&
-        v.url.includes("cdninstagram.com") &&
-        !v.audioUrl &&
-        v.url !== video.url &&
-        (v.sizeBytes || 0) > (video.sizeBytes || 0) * 1.4
-      );
-      if (existingLarger) {
-        existingLarger.audioUrl = video.url;
-        existingLarger.title = (existingLarger.title || "Video").replace(" + Audio", "") + " + Audio";
-        console.log(`[Detector] Retroactively paired existing Instagram video as video, new entry as audio. Audio: ${video.url}`);
-        // Don't register the smaller stream as a separate video
-        updateBadgeCount(tabId);
-        persistDebounced();
-        chrome.runtime.sendMessage({ action: "video_registry_updated", tabId: tabId }).catch(() => {});
+      if (info.kind === "audio") {
+        rememberAudioTrack(tabId, {
+          url: stripRangeParams(video.url),
+          contentType: "audio/mp4",
+          assetId: video.assetId || null,
+          durationSec: video.durationSec || null,
+          sizeBytes: video.sizeBytes || null
+        });
         return;
       }
+      if (info.kind === "video") {
+        video.hasVideo = true;
+        video.hasAudio = false;
+      } else if (info.kind === "muxed") {
+        video.hasVideo = true;
+        video.hasAudio = true;
+      }
+      // A small slice we only kept to look for audio: register it only if the
+      // full stream turned out to be a real (large enough) video.
+      if (video._smallCandidate && !(info.totalSize && info.totalSize >= extensionSettings.minMediaSizeBytes)) {
+        return;
+      }
+      delete video._smallCandidate;
+      registerVideo(tabId, video);
+    });
+    return;
+  }
+
+  // Attach the matching audio stream to a video that has no sound of its own.
+  if (isPairableVideo(video) && !video.audioUrl && video.hasAudio !== true) {
+    const audio = findAudioForVideo(tabId, video);
+    if (audio) {
+      applyAudioPairing(video, audio);
+      console.log(`[Detector] Paired video with its audio stream (${video.audioPairing}). Video: ${video.url}, Audio: ${audio.url}`);
     }
   }
 
@@ -1006,7 +1158,10 @@ function registerVideo(tabId, video) {
       
       existingVideo = tabVideoRegistry.get(tabId).find(v => {
         if (getCleanUrl(v.url) === videoCleanUrl) return true;
-        
+
+        // Other qualities of the same post (Meta CDN asset id).
+        if (video.assetId && v.assetId && v.assetId === video.assetId) return true;
+
         const vPath = getUrlPath(v.url);
         if (videoPath && videoPath.length > 5 && videoPath === vPath) {
           return true;
@@ -1125,24 +1280,45 @@ function registerVideo(tabId, video) {
       } else if (existingVideo) {
         let enriched = false;
         
-        // For Instagram quality selection: only overwrite if new video has a larger size (higher quality)
-        const isInstagramMatch = video.url && video.url.includes("cdninstagram.com") && 
+        // Same post seen in another quality (Instagram, or any stream sharing an asset id):
+        // keep the best one.  A version with sound always beats a silent one.
+        const isInstagramMatch = video.url && video.url.includes("cdninstagram.com") &&
                                  existingVideo.url && existingVideo.url.includes("cdninstagram.com");
-        
-        if (isInstagramMatch) {
-          // Clear pairings created by older heuristic detection runs.
-          if (existingVideo.audioUrl) {
-            delete existingVideo.audioUrl;
-            enriched = true;
-          }
+        const isSameAsset = !!(video.assetId && existingVideo.assetId && video.assetId === existingVideo.assetId);
+
+        if (isInstagramMatch || isSameAsset) {
+          const hasSound = (v) => v.hasAudio === true || !!v.audioUrl;
+          const newSound = hasSound(video);
+          const oldSound = hasSound(existingVideo);
           const newSize = video.sizeBytes || 0;
           const oldSize = existingVideo.sizeBytes || 0;
-          if (newSize > oldSize) {
+          const isBetter = (newSound && !oldSound) || (newSound === oldSound && newSize > oldSize);
+          if (isBetter && video.url !== existingVideo.url) {
+            const keptAudioUrl = video.hasAudio === true ? null : (video.audioUrl || (isSameAsset ? existingVideo.audioUrl : null));
             existingVideo.url = video.url;
             existingVideo.sizeBytes = video.sizeBytes;
+            existingVideo.hasAudio = video.hasAudio;
+            existingVideo.hasVideo = video.hasVideo;
+            existingVideo.durationSec = video.durationSec || existingVideo.durationSec;
+            existingVideo.assetId = video.assetId || existingVideo.assetId;
             existingVideo.thumbnail = video.thumbnail || existingVideo.thumbnail;
+            if (keptAudioUrl) {
+              existingVideo.audioUrl = keptAudioUrl;
+              existingVideo.title = video.title || existingVideo.title;
+            } else {
+              delete existingVideo.audioUrl;
+              existingVideo.title = String(video.title || existingVideo.title || "Video").replace(/ \+ Audio$/, "");
+            }
             enriched = true;
-            console.log(`[Detector] Replaced low quality Instagram video (${oldSize} bytes) with high quality (${newSize} bytes)`);
+            console.log(`[Detector] Replaced Instagram/asset video (${oldSize} bytes, sound: ${oldSound}) with better one (${newSize} bytes, sound: ${newSound})`);
+          } else if (video.audioUrl && !existingVideo.audioUrl && existingVideo.hasAudio !== true) {
+            existingVideo.audioUrl = video.audioUrl;
+            existingVideo.title = video.title || existingVideo.title;
+            enriched = true;
+          }
+          if (video.durationSec && !existingVideo.durationSec) {
+            existingVideo.durationSec = video.durationSec;
+            enriched = true;
           }
         } else {
           // Standard enrichment for other videos
@@ -1190,12 +1366,12 @@ function registerVideo(tabId, video) {
     probeSize(video.url)
       .then((size) => {
         if (size !== null && !isNaN(size)) {
-          if (size < MIN_DIRECT_MEDIA_SIZE) {
+          if (size < extensionSettings.minMediaSizeBytes) {
             console.log(`[Detector] Skipping small DOM media (${size} bytes): ${video.url}`);
             return;
           }
           video.sizeBytes = size;
-        } else {
+        } else if (extensionSettings.filterAdClips) {
           // If size is completely unknown, filter out obvious ad/promo/loop keywords to avoid junk cards
           const lowerUrl = video.url.toLowerCase();
           if (lowerUrl.includes("ad") || lowerUrl.includes("promo") || lowerUrl.includes("loop") || lowerUrl.includes("badge") || lowerUrl.includes("icon") || lowerUrl.includes("/ad/")) {
@@ -1216,6 +1392,11 @@ function registerVideo(tabId, video) {
 
 // Recalculates total downloading options available and updates badge text
 function updateBadgeCount(tabId) {
+  if (!extensionSettings.showBadgeCount) {
+    chrome.action.setBadgeText({ tabId, text: "" });
+    return;
+  }
+
   const registry = (tabVideoRegistry.get(tabId) || []).filter(isPlayableDetectedVideo);
   let totalOptions = 0;
   
@@ -1304,7 +1485,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
         
-        fetch("http://localhost:3000/api/ping")
+        fetch(`${getBackendBaseUrl()}/api/ping`)
           .then(res => {
             if (res.ok) {
               clearInterval(checkInterval);
@@ -1344,7 +1525,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({ success: true, running: false });
     
   } else if (message.action === "get_backend_status") {
-    fetch("http://localhost:3000/api/ping")
+    fetch(`${getBackendBaseUrl()}/api/ping`)
       .then(res => {
         sendResponse({ running: res.ok });
       })
@@ -1355,14 +1536,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.action === "clear_video_registry") {
-    if (tabId) {
-      console.log(`[Detector] Tab ${tabId} requested registry clear (reload).`);
-      tabVideoRegistry.set(tabId, []);
-      delete tabYoutubeMediaState[tabId];
-      unregisterDnrRulesForDownload(tabId);
-      chrome.action.setBadgeText({ tabId, text: "" });
+    const targetTabId = message.tabId || tabId;
+    if (targetTabId) {
+      console.log(`[Detector] Tab ${targetTabId} requested registry clear.`);
+      tabVideoRegistry.set(targetTabId, []);
+      delete tabYoutubeMediaState[targetTabId];
+      unregisterDnrRulesForDownload(targetTabId);
+      chrome.action.setBadgeText({ tabId: targetTabId, text: "" });
       persistDebounced();
-      chrome.runtime.sendMessage({ action: "video_registry_cleared", tabId: tabId }).catch(() => {});
+      chrome.runtime.sendMessage({ action: "video_registry_cleared", tabId: targetTabId }).catch(() => {});
     }
     sendResponse({ success: true });
   } else if (message.action === "register_youtube_format") {
@@ -1511,6 +1693,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // Delegate Spotify track download to offscreen document
     handleSpotifyDownload(message.tabId, message.spotifyUrl, message.pageTitle, message.quality);
     sendResponse({ success: true });
+  } else if (message.action === "overlay_get_options") {
+    // The on-video download button asks what can be downloaded for its video.
+    if (!tabId) {
+      sendResponse({ options: [] });
+      return false;
+    }
+    buildOverlayOptions(tabId, sender, message.info || {})
+      .then((result) => sendResponse(result))
+      .catch((err) => sendResponse({ options: [], error: err.message }));
+    return true;
+  } else if (message.action === "overlay_start_download") {
+    if (!tabId) {
+      sendResponse({ success: false, error: "No tab" });
+      return false;
+    }
+    startOverlayDownload(tabId, sender.frameId || 0, message.optionId)
+      .then((result) => sendResponse(result))
+      .catch((err) => sendResponse({ success: false, error: err.message }));
+    return true;
+  } else if (message.action === "overlay_cancel_download") {
+    if (tabId) {
+      chrome.runtime.sendMessage({ action: "cancel_offscreen_hls_download", tabId }).catch(() => {});
+      delete activeDownloads[tabId];
+      closeOffscreenDocument();
+    }
+    sendResponse({ success: true });
   } else if (message.action === "cancel_hls_download") {
     // Cancel download in offscreen document
     chrome.runtime.sendMessage({
@@ -1519,20 +1727,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }).catch(() => {});
     delete activeDownloads[message.tabId];
     closeOffscreenDocument();
+    notifyOverlay(message.tabId, { action: "overlay_download_error", error: "Download cancelled." });
     sendResponse({ success: true });
   } else if (message.action === "download_progress_update") {
     // Save progress updates in background state
     if (activeDownloads[message.tabId]) {
       activeDownloads[message.tabId].progress = message.progress;
     }
+    notifyOverlay(message.tabId, { action: "overlay_download_progress", progress: message.progress });
   } else if (message.action === "offscreen_download_complete") {
     // Download successfully triggered in offscreen context, perform cleanup
     delete activeDownloads[message.tabId];
     closeOffscreenDocument();
+    notifyOverlay(message.tabId, { action: "overlay_download_complete" });
   } else if (message.action === "download_error") {
     // Download errored, clean up
     delete activeDownloads[message.tabId];
     closeOffscreenDocument();
+    notifyOverlay(message.tabId, { action: "overlay_download_error", error: message.error });
   } else if (message.action === "unregister_dnr_rules") {
     unregisterDnrRulesForDownload(message.tabId).then(() => {
       sendResponse({ success: true });
@@ -1630,7 +1842,7 @@ async function checkYtdlpSupportInBackground(tabId, url, title) {
   }
   
   try {
-    const checkUrl = `http://localhost:3000/api/youtube-formats?url=${encodeURIComponent(url)}`;
+    const checkUrl = `${getBackendBaseUrl()}/api/youtube-formats?url=${encodeURIComponent(url)}`;
     const res = await fetch(checkUrl);
     if (!res.ok) return;
     const data = await res.json();
@@ -1777,6 +1989,7 @@ async function handleHlsDownload(tabId, m3u8Url, qualityTitle, frameId) {
       tabId: tabId,
       error: error.message
     }).catch(() => {});
+    notifyOverlay(tabId, { action: "overlay_download_error", error: error.message });
     delete activeDownloads[tabId];
     closeOffscreenDocument();
   }
@@ -1814,6 +2027,7 @@ async function handleCombinedMediaDownload(tabId, videoUrl, audioUrl, pageTitle,
       tabId: tabId,
       error: error.message
     }).catch(() => {});
+    notifyOverlay(tabId, { action: "overlay_download_error", error: error.message });
     delete activeDownloads[tabId];
     closeOffscreenDocument();
   }
@@ -1851,6 +2065,7 @@ async function handleDirectDownload(tabId, url, pageTitle, expectedSize, frameId
       tabId: tabId,
       error: error.message
     }).catch(() => {});
+    notifyOverlay(tabId, { action: "overlay_download_error", error: error.message });
     delete activeDownloads[tabId];
     closeOffscreenDocument();
   }
@@ -1890,6 +2105,7 @@ async function handleYoutubeDownload(tabId, videoUrl, audioUrl, pageTitle, resol
       tabId: tabId,
       error: error.message
     }).catch(() => {});
+    notifyOverlay(tabId, { action: "overlay_download_error", error: error.message });
     delete activeDownloads[tabId];
     closeOffscreenDocument();
   }
@@ -1923,7 +2139,228 @@ async function handleSpotifyDownload(tabId, spotifyUrl, pageTitle, quality) {
       tabId: tabId,
       error: error.message
     }).catch(() => {});
+    notifyOverlay(tabId, { action: "overlay_download_error", error: error.message });
     delete activeDownloads[tabId];
     closeOffscreenDocument();
   }
+}
+
+// ---------------------------------------------------------------------------
+// On-video download button (overlay.js)
+// ---------------------------------------------------------------------------
+// overlay.js shows a small button on the video being watched.  When it is
+// tapped we work out which detected streams belong to that video and offer
+// them as a short list; picking one starts the same download paths the popup
+// uses (merge with sound, HLS qualities, yt-dlp backend).
+
+const overlayOptionStore = {};   // tabId -> Map(optionId -> download payload)
+const overlayDownloadFrame = {}; // tabId -> frameId of the button that started the download
+
+function notifyOverlay(tabId, payload) {
+  if (typeof tabId !== "number" || !(tabId in overlayDownloadFrame)) return;
+  chrome.tabs.sendMessage(tabId, payload, { frameId: overlayDownloadFrame[tabId] }).catch(() => {});
+  if (payload.action === "overlay_download_complete" || payload.action === "overlay_download_error") {
+    delete overlayDownloadFrame[tabId];
+  }
+}
+
+function formatOverlaySize(bytes) {
+  if (!bytes) return "";
+  const mb = bytes / (1024 * 1024);
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb.toFixed(1)} MB`;
+}
+
+function overlayResolutionLabel(video) {
+  const res = video.resolution;
+  if (!res || res === "Direct" || res === "Auto" || res === "Detected") return "";
+  const m = /^(\d+)x(\d+)$/.exec(res);
+  return m ? `${Math.min(+m[1], +m[2])}p` : res;
+}
+
+async function isBackendRunning() {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    const res = await fetch(`${getBackendBaseUrl()}/api/ping`, { signal: controller.signal });
+    clearTimeout(timer);
+    return res.ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function fetchBackendQualities(url) {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    const res = await fetch(`${getBackendBaseUrl()}/api/youtube-formats?url=${encodeURIComponent(url)}`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data && data.qualities && data.qualities.length ? data.qualities : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// info (from overlay.js): { src, duration, pageUrl, title, pageVideos: { videos, playingIndex } }
+// Each option: { id, group, audio: "sound" | "muted", title, badge, meta, size }
+async function buildOverlayOptions(tabId, sender, info) {
+  const registry = (tabVideoRegistry.get(tabId) || []).filter(isPlayableDetectedVideo);
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const tabUrl = (tab && tab.url) || info.pageUrl || "";
+  const tabTitle = (tab && tab.title) || info.title || "video";
+  const frameId = sender.frameId || 0;
+
+  const options = [];
+  const store = new Map();
+  const add = (group, opt, payload) => {
+    const id = String(options.length + 1);
+    options.push({ id, group, audio: opt.audio || "sound", title: opt.title, badge: opt.badge || null, meta: opt.meta || "", size: opt.size || "" });
+    store.set(id, payload);
+  };
+  const hdBadge = (label) => {
+    const h = parseInt(label, 10);
+    if (h >= 2160) return "4K";
+    if (h >= 1440) return "2K";
+    if (h >= 720) return "HD";
+    return null;
+  };
+
+  const isYoutubePage = /youtube\.com\/(watch|shorts)|youtu\.be\//i.test(tabUrl);
+  let backendRunning = null;
+  const backendUp = async () => (backendRunning === null ? (backendRunning = await isBackendRunning()) : backendRunning);
+  const addBackend = (group, qualities) => {
+    qualities.forEach((q) => {
+      const isBest = /best/i.test(q.resolution);
+      add(group, {
+        audio: "sound",
+        title: isBest ? "Best quality" : q.resolution,
+        badge: isBest ? null : hdBadge(q.resolution),
+        meta: "MP4 · merged by yt-dlp"
+      }, { kind: "backend", url: tabUrl, resolution: q.resolution, title: tabTitle });
+    });
+  };
+
+  // 1. YouTube: the downloader goes through the local yt-dlp backend.
+  if (isYoutubePage) {
+    if (await backendUp()) {
+      const card = registry.find((v) => v.type === "youtube");
+      const qualities = (card && card.qualities && card.qualities.length && card.qualities[0].label)
+        ? card.qualities
+        : (await fetchBackendQualities(tabUrl)) || ["Best", "1080p", "720p", "480p", "360p"].map((r) => ({ resolution: r }));
+      addBackend("YouTube", qualities);
+    }
+    return finishOverlayOptions(tabId, options, store, { backendNeeded: !(await backendUp()) });
+  }
+
+  // 2. Direct streams that belong to this exact video element.
+  const direct = registry.filter((v) => v.url && !["hls", "dash", "youtube", "ytdlp", "spotify", "vimeo"].includes(v.type));
+  let matched = [];
+  if (info.src && !info.src.startsWith("blob:")) {
+    const want = stripRangeParams(info.src).split("#")[0];
+    matched = direct.filter((v) => stripRangeParams(v.url).split("#")[0] === want);
+  }
+  if (!matched.length && info.pageVideos && info.pageVideos.videos && info.pageVideos.videos.length) {
+    const cards = direct.filter((v) => v.durationSec).map((v) => ({ key: v.url, durationSec: v.durationSec }));
+    const matches = matchCardsToPageVideos(cards, info.pageVideos);
+    matched = direct.filter((v) => (matches.get(v.url) || {}).state === "playing");
+  }
+  const pageTitleFor = (v) => (v.pageTitle && v.pageTitle !== "Video Stream" ? v.pageTitle : tabTitle);
+  const addDirect = (v, group) => {
+    if (v.hasAudio === false && !v.audioUrl) return;
+    const res = overlayResolutionLabel(v);
+    const size = formatOverlaySize(v.sizeBytes);
+    const ext = String(v.type || "mp4").toUpperCase();
+    const title = res ? `${pageTitleFor(v)}_${res}` : pageTitleFor(v);
+    const name = res || "Original";
+    if (v.audioUrl) {
+      add(group, { audio: "sound", title: name, badge: hdBadge(res), meta: `${ext} · video + audio merged`, size },
+        { kind: "combined", videoUrl: v.url, audioUrl: v.audioUrl, title, frameId: v.frameId || frameId });
+    } else {
+      add(group, {
+        audio: "sound",
+        title: name,
+        badge: hdBadge(res),
+        meta: `${ext} · single file`,
+        size
+      }, { kind: "direct", url: v.url, expectedSize: v.sizeBytes || null, title, frameId: v.frameId || frameId });
+    }
+  };
+  [...matched].sort((a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0)).forEach((v) => addDirect(v, "This video"));
+
+  // 3. HLS streams on the page (adaptive players such as Twitter/X, news sites).
+  if (!matched.length) {
+    registry.filter((v) => v.type === "hls").forEach((v) => {
+      const group = v.pageTitle && v.pageTitle !== "Video Stream" ? v.pageTitle.slice(0, 40) : "Stream";
+      const qualities = [...(v.qualities || [])].sort((a, b) => (parseInt(b.resolution) || 0) - (parseInt(a.resolution) || 0));
+      if (!qualities.length) {
+        add(group, { audio: "sound", title: "Auto quality", meta: "HLS stream" },
+          { kind: "hls", url: v.url, qualityTitle: "Auto", frameId: v.frameId || frameId });
+      }
+      qualities.forEach((q) => {
+        const label = q.resolution && /^\d+x\d+$/.test(q.resolution)
+          ? `${Math.min(...q.resolution.split("x").map(Number))}p`
+          : (q.resolution || q.quality);
+        const mbps = q.bandwidth ? `${(q.bandwidth / 1e6).toFixed(1)} Mbps` : "";
+        const est = q.bandwidth && info.duration ? `~${formatOverlaySize((q.bandwidth / 8) * info.duration)}` : "";
+        add(group, { audio: "sound", title: label, badge: hdBadge(label), meta: ["HLS", mbps].filter(Boolean).join(" · "), size: est },
+          { kind: "hls", url: v.url, qualityTitle: q.quality, frameId: v.frameId || frameId });
+      });
+    });
+  }
+
+  // 4. Nothing tied to this element: offer the other streams found on the page.
+  if (!options.length) {
+    [...direct].sort((a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0)).slice(0, 4).forEach((v) => addDirect(v, "Other videos on this page"));
+  }
+
+  // 5. yt-dlp backend for the page (works for many sites, merges sound itself).
+  if (/^https?:/i.test(tabUrl) && await backendUp()) {
+    const card = registry.find((v) => v.type === "ytdlp");
+    const qualities = card && card.qualities && card.qualities.length ? card.qualities.slice(0, 5) : [{ resolution: "Best" }];
+    addBackend("yt-dlp backend", qualities);
+  }
+
+  return finishOverlayOptions(tabId, options, store, { backendNeeded: false });
+}
+
+function finishOverlayOptions(tabId, options, store, extra) {
+  overlayOptionStore[tabId] = store;
+  return {
+    options,
+    busy: !!activeDownloads[tabId],
+    progress: activeDownloads[tabId] ? activeDownloads[tabId].progress : null,
+    ...extra
+  };
+}
+
+async function startOverlayDownload(tabId, frameId, optionId) {
+  const payload = overlayOptionStore[tabId] && overlayOptionStore[tabId].get(String(optionId));
+  if (!payload) return { success: false, error: "This option has expired. Open the menu again." };
+  if (activeDownloads[tabId]) return { success: false, error: "A download is already running in this tab." };
+
+  if (payload.kind === "backend" && !(await isBackendRunning())) {
+    return { success: false, error: "Start the backend first (extension popup → Start Backend)." };
+  }
+
+  overlayDownloadFrame[tabId] = frameId;
+  switch (payload.kind) {
+    case "combined":
+      handleCombinedMediaDownload(tabId, payload.videoUrl, payload.audioUrl, payload.title, payload.frameId);
+      break;
+    case "direct":
+      handleDirectDownload(tabId, payload.url, payload.title, payload.expectedSize, payload.frameId);
+      break;
+    case "hls":
+      handleHlsDownload(tabId, payload.url, payload.qualityTitle, payload.frameId);
+      break;
+    case "backend":
+      handleYoutubeDownload(tabId, null, null, `${payload.title}_${payload.resolution}`, payload.resolution, null, payload.url);
+      break;
+    default:
+      delete overlayDownloadFrame[tabId];
+      return { success: false, error: "Unknown option" };
+  }
+  return { success: true };
 }

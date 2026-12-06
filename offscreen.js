@@ -3,6 +3,47 @@ import { parseM3U8 } from './hls-parser.js';
 import { HlsDownloader, DirectMediaMerger, DirectMediaDownloader, YoutubeDownloader, SpotifyDownloader } from './downloader.js';
 
 const activeDownloads = {};
+let includeQualityInFilename = true;
+
+if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+  chrome.storage.local.get({ includeQualityInFilename: true }, (data) => {
+    includeQualityInFilename = data.includeQualityInFilename !== false;
+  });
+  if (chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === "local" && changes.includeQualityInFilename) {
+        includeQualityInFilename = changes.includeQualityInFilename.newValue !== false;
+      }
+    });
+  }
+}
+
+// Progress reporting shared by every download type.  Downloads with several
+// parts (video + audio, many segments, a backend job) report numbers that can
+// briefly go backwards; the bar must only ever move forward.
+function createProgressReporter(tabId) {
+  let lastPct = 0;
+  let lastBytes = 0;
+  let lastTotal = null;
+  const reporter = (progress) => {
+    // Ignore late updates from a download that was cancelled or replaced.
+    if (reporter.stopped) return;
+    const p = (typeof progress === "object" && progress !== null) ? { ...progress } : { percentage: Number(progress) || 0 };
+    let pct = Math.max(0, Math.min(100, Number(p.percentage) || 0));
+    // Hold at 99% until the file is actually finished and handed to Chrome.
+    if (p.status !== "completed" && pct >= 100) pct = 99;
+    lastPct = Math.max(lastPct, Math.round(pct));
+    lastBytes = Math.max(lastBytes, Number(p.downloadedBytes) || 0);
+    if (p.totalBytes && (!lastTotal || p.totalBytes > lastTotal)) lastTotal = p.totalBytes;
+    if (lastTotal && lastBytes > lastTotal) lastTotal = lastBytes;
+    p.percentage = lastPct;
+    p.downloadedBytes = lastBytes;
+    p.totalBytes = lastTotal;
+    chrome.runtime.sendMessage({ action: "download_progress_update", tabId, progress: p }).catch(() => {});
+  };
+  reporter.stopped = false;
+  return reporter;
+}
 
 console.log("[Offscreen] Offscreen script initialized.");
 
@@ -45,6 +86,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   } else if (message.action === "cancel_offscreen_hls_download") {
     const downloader = activeDownloads[message.tabId];
     if (downloader) {
+      if (downloader.__reporter) downloader.__reporter.stopped = true;
       downloader.cancel();
       delete activeDownloads[message.tabId];
     }
@@ -55,16 +97,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 async function handleCombinedMediaDownload(tabId, videoUrl, audioUrl, pageTitle, frameId) {
   console.log(`[Offscreen] Initiating combined media download for tab ${tabId}`);
+  const reporter = createProgressReporter(tabId);
   try {
-    const merger = new DirectMediaMerger(videoUrl, audioUrl, (progress) => {
-      chrome.runtime.sendMessage({
-        action: "download_progress_update",
-        tabId: tabId,
-        progress: progress
-      }).catch(() => {});
-    }, tabId, frameId);
+    const merger = new DirectMediaMerger(videoUrl, audioUrl, reporter, tabId, frameId);
     activeDownloads[tabId] = merger;
+    merger.__reporter = reporter;
     const result = await merger.start();
+    reporter.stopped = true;
     const blob = result.blob || result;
     const extension = result.extension || "mp4";
 
@@ -89,6 +128,7 @@ async function handleCombinedMediaDownload(tabId, videoUrl, audioUrl, pageTitle,
       chrome.runtime.sendMessage({ action: "offscreen_download_complete", tabId }).catch(() => {});
     }, 1000);
   } catch (error) {
+    reporter.stopped = true;
     console.error(`[Offscreen] Combined media download failed:`, error);
     chrome.runtime.sendMessage({
       action: "download_error",
@@ -101,6 +141,7 @@ async function handleCombinedMediaDownload(tabId, videoUrl, audioUrl, pageTitle,
 
 async function handleHlsDownload(tabId, m3u8Url, qualityTitle, pageTitle, frameId) {
   console.log(`[Offscreen] Initiating download for tab ${tabId}: ${m3u8Url}`);
+  const reporter = createProgressReporter(tabId);
   try {
     // 1. Fetch and parse manifest
     const qualities = await parseM3U8(m3u8Url, tabId, frameId);
@@ -117,19 +158,12 @@ async function handleHlsDownload(tabId, m3u8Url, qualityTitle, pageTitle, frameI
     }
 
     // 2. Start segment downloader
-    const downloader = new HlsDownloader(downloadUrl, (progress) => {
-      // Forward progress directly to popup/background
-      chrome.runtime.sendMessage({
-        action: "download_progress_update",
-        tabId: tabId,
-        progress: progress
-      }).catch(() => {
-        // Suppress errors when popup is closed
-      });
-    }, audioUrl, tabId, frameId);
+    const downloader = new HlsDownloader(downloadUrl, reporter, audioUrl, tabId, frameId);
 
     activeDownloads[tabId] = downloader;
+    downloader.__reporter = reporter;
     const result = await downloader.start();
+    reporter.stopped = true;
     const blob = result.blob || result;
     const extension = result.extension || "mp4";
     
@@ -138,7 +172,7 @@ async function handleHlsDownload(tabId, m3u8Url, qualityTitle, pageTitle, frameI
     // 3. Create Object URL (Supported here!)
     const objectUrl = URL.createObjectURL(blob);
     
-    const qualitySuffix = (qualityTitle && qualityTitle !== "Auto") ? `_${qualityTitle}` : "";
+    const qualitySuffix = (includeQualityInFilename && qualityTitle && qualityTitle !== "Auto") ? `_${qualityTitle}` : "";
     const safeTitle = sanitizeFilename(`${pageTitle}${qualitySuffix}`, "hls_video");
 
     console.log(`[Offscreen] Merging complete. Triggering native anchor download for: ${safeTitle}.${extension}`);
@@ -161,6 +195,7 @@ async function handleHlsDownload(tabId, m3u8Url, qualityTitle, pageTitle, frameI
     }, 1000);
 
   } catch (error) {
+    reporter.stopped = true;
     console.error(`[Offscreen] Download failed:`, error);
     chrome.runtime.sendMessage({
       action: "download_error",
@@ -173,17 +208,14 @@ async function handleHlsDownload(tabId, m3u8Url, qualityTitle, pageTitle, frameI
 
 async function handleDirectDownload(tabId, url, pageTitle, expectedSize, frameId) {
   console.log(`[Offscreen] Initiating direct download for tab ${tabId}: ${url}, expectedSize: ${expectedSize}`);
+  const reporter = createProgressReporter(tabId);
   try {
-    const downloader = new DirectMediaDownloader(url, (progress) => {
-      chrome.runtime.sendMessage({
-        action: "download_progress_update",
-        tabId: tabId,
-        progress: progress
-      }).catch(() => {});
-    }, tabId, frameId, expectedSize);
+    const downloader = new DirectMediaDownloader(url, reporter, tabId, frameId, expectedSize);
 
     activeDownloads[tabId] = downloader;
+    downloader.__reporter = reporter;
     const result = await downloader.start();
+    reporter.stopped = true;
     const blob = result.blob;
     const extension = result.extension;
 
@@ -212,6 +244,7 @@ async function handleDirectDownload(tabId, url, pageTitle, expectedSize, frameId
     }, 1000);
 
   } catch (error) {
+    reporter.stopped = true;
     console.error(`[Offscreen] Direct media download failed:`, error);
     chrome.runtime.sendMessage({
       action: "download_error",
@@ -224,17 +257,14 @@ async function handleDirectDownload(tabId, url, pageTitle, expectedSize, frameId
 
 async function handleYoutubeDownload(tabId, videoUrl, audioUrl, pageTitle, resolution, frameId, youtubeUrl) {
   console.log(`[Offscreen] Initiating YouTube download for tab ${tabId}. Video: ${videoUrl}, Audio: ${audioUrl}, YoutubeUrl: ${youtubeUrl}`);
+  const reporter = createProgressReporter(tabId);
   try {
-    const downloader = new YoutubeDownloader(videoUrl, audioUrl, (progress) => {
-      chrome.runtime.sendMessage({
-        action: "download_progress_update",
-        tabId: tabId,
-        progress: progress
-      }).catch(() => {});
-    }, tabId, frameId, youtubeUrl, resolution);
+    const downloader = new YoutubeDownloader(videoUrl, audioUrl, reporter, tabId, frameId, youtubeUrl, resolution);
 
     activeDownloads[tabId] = downloader;
+    downloader.__reporter = reporter;
     const result = await downloader.start();
+    reporter.stopped = true;
     const blob = result.blob;
     const extension = result.extension;
 
@@ -247,7 +277,8 @@ async function handleYoutubeDownload(tabId, videoUrl, audioUrl, pageTitle, resol
     
     const a = document.createElement("a");
     a.href = objectUrl;
-    a.download = `${safeTitle}_${resolution || "1080p"}.${extension}`;
+    const ytSuffix = includeQualityInFilename ? `_${resolution || "1080p"}` : "";
+    a.download = `${safeTitle}${ytSuffix}.${extension}`;
     document.body.appendChild(a);
     a.click();
 
@@ -263,6 +294,7 @@ async function handleYoutubeDownload(tabId, videoUrl, audioUrl, pageTitle, resol
     }, 1000);
 
   } catch (error) {
+    reporter.stopped = true;
     console.error(`[Offscreen] YouTube download failed:`, error);
     chrome.runtime.sendMessage({
       action: "download_error",
@@ -275,17 +307,14 @@ async function handleYoutubeDownload(tabId, videoUrl, audioUrl, pageTitle, resol
 
 async function handleSpotifyDownload(tabId, spotifyUrl, pageTitle, quality) {
   console.log(`[Offscreen] Initiating Spotify download for tab ${tabId}. Url: ${spotifyUrl}, Quality: ${quality}`);
+  const reporter = createProgressReporter(tabId);
   try {
-    const downloader = new SpotifyDownloader(spotifyUrl, (progress) => {
-      chrome.runtime.sendMessage({
-        action: "download_progress_update",
-        tabId: tabId,
-        progress: progress
-      }).catch(() => {});
-    }, pageTitle, quality);
+    const downloader = new SpotifyDownloader(spotifyUrl, reporter, pageTitle, quality);
 
     activeDownloads[tabId] = downloader;
+    downloader.__reporter = reporter;
     const result = await downloader.start();
+    reporter.stopped = true;
     const blob = result.blob;
     const extension = result.extension;
 
@@ -298,7 +327,8 @@ async function handleSpotifyDownload(tabId, spotifyUrl, pageTitle, quality) {
     
     const a = document.createElement("a");
     a.href = objectUrl;
-    a.download = `${safeTitle}_${quality}.${extension}`;
+    const spotifySuffix = includeQualityInFilename ? `_${quality}` : "";
+    a.download = `${safeTitle}${spotifySuffix}.${extension}`;
     document.body.appendChild(a);
     a.click();
 
@@ -314,6 +344,7 @@ async function handleSpotifyDownload(tabId, spotifyUrl, pageTitle, quality) {
     }, 1000);
 
   } catch (error) {
+    reporter.stopped = true;
     console.error(`[Offscreen] Spotify download failed:`, error);
     chrome.runtime.sendMessage({
       action: "download_error",

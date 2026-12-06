@@ -78,6 +78,74 @@ function ensureYtdlp() {
 // Global object to track download progress
 const downloadProgress = {};
 
+// Turns yt-dlp's console output into one steadily rising progress value.
+// yt-dlp downloads the video stream and then the audio stream, and each one
+// restarts at 0% - reported as-is that made the bar jump back and forth.
+// Here each stream fills its share of the bar and the value never goes down.
+function createYtdlpProgressTracker(fileName, finishingStatus) {
+    let streamCount = 1;      // from "Downloading 1 format(s): 137+140"
+    let streamIndex = -1;     // incremented on every "Destination:" line
+    let finishedBytes = 0;    // size of the streams already completed
+    let currentTotal = 0;
+    let lastPercentage = 0;
+    const toBytes = (value, unit) => {
+        const u = unit.toLowerCase();
+        let m = 1;
+        if (u.startsWith('g')) m = 1024 * 1024 * 1024;
+        else if (u.startsWith('m')) m = 1024 * 1024;
+        else if (u.startsWith('k')) m = 1024;
+        return Math.round(value * m);
+    };
+    const publish = (percentage, downloadedBytes, totalBytes, status) => {
+        lastPercentage = Math.max(lastPercentage, Math.min(99, percentage));
+        const rounded = Math.round(lastPercentage * 10) / 10;
+        downloadProgress[fileName] = {
+            progress: rounded,
+            percentage: rounded,
+            downloadedBytes,
+            totalBytes,
+            status
+        };
+    };
+
+    return (chunk) => {
+        for (const line of chunk.split(/\r?\n|\r/)) {
+            if (!line.trim()) continue;
+
+            const formats = line.match(/Downloading \d+ format\(s\):\s*(\S+)/);
+            if (formats) {
+                streamCount = Math.max(1, formats[1].split('+').length);
+                continue;
+            }
+
+            if (/\[download\] Destination:/.test(line) || /\[download\] .* has already been downloaded/.test(line)) {
+                if (streamIndex >= 0) finishedBytes += currentTotal;
+                streamIndex++;
+                currentTotal = 0;
+                continue;
+            }
+
+            if (line.includes('[Merger]') || line.includes('Merging formats') ||
+                (finishingStatus === 'converting' && (line.includes('[ExtractAudio]') || line.includes('[ffmpeg]')))) {
+                const total = finishedBytes + currentTotal || null;
+                publish(99, total || 0, total, finishingStatus);
+                continue;
+            }
+
+            const match = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%(?:\s+of\s+~?\s*(\d+(?:\.\d+)?)\s*([KMG]i?B))?/i);
+            if (!match) continue;
+
+            const streamPct = Math.min(100, parseFloat(match[1]));
+            if (match[2]) currentTotal = Math.max(currentTotal, toBytes(parseFloat(match[2]), match[3]));
+            const index = Math.max(0, Math.min(streamIndex, streamCount - 1));
+            const overall = ((index + streamPct / 100) / streamCount) * 100;
+            const downloaded = finishedBytes + Math.round((streamPct / 100) * currentTotal);
+            const knownTotal = finishedBytes + currentTotal;
+            publish(overall, downloaded, index === streamCount - 1 && knownTotal ? knownTotal : null, 'downloading');
+        }
+    };
+}
+
 // GET /api/progress/:fileName
 app.get('/api/progress/:fileName', (req, res) => {
     const fileName = req.params.fileName;
@@ -215,6 +283,7 @@ app.post('/api/download-youtube-video', (req, res) => {
         url,
         '--no-playlist',
         '--no-warnings',
+        '--newline',
         '--format', formatArg,
         '--merge-output-format', 'mp4',
         '--output', fileName,
@@ -237,64 +306,11 @@ app.post('/api/download-youtube-video', (req, res) => {
         downloadProgress[fileName] = -1;
     });
 
+    const trackProgress = createYtdlpProgressTracker(fileName, 'muxing');
     child.stdout.on('data', (data) => {
         const output = data.toString();
         console.log(`[yt-dlp stdout] ${output.trim()}`);
-        
-        // Track merger/muxing state
-        if (output.includes('[Merger]') || output.includes('Merging formats')) {
-            const current = downloadProgress[fileName] || {};
-            downloadProgress[fileName] = {
-                progress: 99,
-                percentage: 99,
-                downloadedBytes: current.totalBytes || 0,
-                totalBytes: current.totalBytes || null,
-                status: 'muxing'
-            };
-            return;
-        }
-
-        // Match percentage and total size
-        // Example: "[download]  28.5% of   34.11MiB"
-        const match = output.match(/(\d+(?:\.\d+)?)%\s*of\s*(\d+(?:\.\d+)?)(\w+)/);
-        if (match) {
-            let percentage = parseFloat(match[1]);
-            if (percentage >= 100) percentage = 99;
-            const sizeVal = parseFloat(match[2]);
-            const unit = match[3].toLowerCase(); // e.g. "mib", "kib"
-            
-            // Convert to bytes
-            let multiplier = 1;
-            if (unit.startsWith('g')) multiplier = 1024 * 1024 * 1024;
-            else if (unit.startsWith('m')) multiplier = 1024 * 1024;
-            else if (unit.startsWith('k')) multiplier = 1024;
-            
-            const totalBytes = Math.round(sizeVal * multiplier);
-            const downloadedBytes = Math.round((percentage / 100) * totalBytes);
-            
-            downloadProgress[fileName] = {
-                progress: percentage,
-                percentage: percentage,
-                downloadedBytes: downloadedBytes,
-                totalBytes: totalBytes,
-                status: 'downloading'
-            };
-        } else {
-            // Fallback for simple percentage
-            const simpleMatch = output.match(/(\d+(?:\.\d+)?)%/);
-            if (simpleMatch) {
-                let percentage = parseFloat(simpleMatch[1]);
-                if (percentage >= 100) percentage = 99;
-                const current = downloadProgress[fileName] || {};
-                downloadProgress[fileName] = {
-                    progress: percentage,
-                    percentage: percentage,
-                    downloadedBytes: current.downloadedBytes || 0,
-                    totalBytes: current.totalBytes || null,
-                    status: 'downloading'
-                };
-            }
-        }
+        trackProgress(output);
     });
 
     child.stderr.on('data', (data) => {
@@ -406,6 +422,7 @@ app.post('/api/download-spotify-track', async (req, res) => {
         `ytsearch1:${searchQuery}`,
         '--no-playlist',
         '--no-warnings',
+        '--newline',
         '--extract-audio',
         '--audio-format', ext,
         '--audio-quality', audioQuality,
@@ -429,59 +446,11 @@ app.post('/api/download-spotify-track', async (req, res) => {
         downloadProgress[fileName] = -1;
     });
 
+    const trackProgress = createYtdlpProgressTracker(fileName, 'converting');
     child.stdout.on('data', (data) => {
         const output = data.toString();
         console.log(`[yt-dlp stdout] ${output.trim()}`);
-        
-        if (output.includes('[ExtractAudio]') || output.includes('[ffmpeg]') || output.includes('Destination:')) {
-            const current = downloadProgress[fileName] || {};
-            downloadProgress[fileName] = {
-                progress: 99,
-                percentage: 99,
-                downloadedBytes: current.totalBytes || 0,
-                totalBytes: current.totalBytes || null,
-                status: 'converting'
-            };
-            return;
-        }
-
-        const match = output.match(/(\d+(?:\.\d+)?)%\s*of\s*(\d+(?:\.\d+)?)(\w+)/);
-        if (match) {
-            let percentage = parseFloat(match[1]);
-            if (percentage >= 100) percentage = 99;
-            const sizeVal = parseFloat(match[2]);
-            const unit = match[3].toLowerCase();
-            
-            let multiplier = 1;
-            if (unit.startsWith('g')) multiplier = 1024 * 1024 * 1024;
-            else if (unit.startsWith('m')) multiplier = 1024 * 1024;
-            else if (unit.startsWith('k')) multiplier = 1024;
-            
-            const totalBytes = Math.round(sizeVal * multiplier);
-            const downloadedBytes = Math.round((percentage / 100) * totalBytes);
-            
-            downloadProgress[fileName] = {
-                progress: percentage,
-                percentage: percentage,
-                downloadedBytes: downloadedBytes,
-                totalBytes: totalBytes,
-                status: 'downloading'
-            };
-        } else {
-            const simpleMatch = output.match(/(\d+(?:\.\d+)?)%/);
-            if (simpleMatch) {
-                let percentage = parseFloat(simpleMatch[1]);
-                if (percentage >= 100) percentage = 99;
-                const current = downloadProgress[fileName] || {};
-                downloadProgress[fileName] = {
-                    progress: percentage,
-                    percentage: percentage,
-                    downloadedBytes: current.downloadedBytes || 0,
-                    totalBytes: current.totalBytes || null,
-                    status: 'downloading'
-                };
-            }
-        }
+        trackProgress(output);
     });
 
     child.stderr.on('data', (data) => {

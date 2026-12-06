@@ -1,5 +1,6 @@
 // popup.js
 import { parseM3U8 } from './hls-parser.js';
+import { matchCardsToPageVideos, sortByPlayback } from './reel-matcher.js';
 
 let activeTabId = null;
 let activeTabUrl = "";
@@ -7,9 +8,41 @@ let currentVideos = [];
 let activeTab = "sniff";
 let isSearchingYtdlp = false;
 
+const DEFAULT_SETTINGS = {
+  overlayEnabled: true,
+  overlayButtonSize: 34,
+  overlayShowBg: true,
+  overlayIconStyle: "tray",
+  overlayIconColor: "auto",
+  overlayOpacity: 100,
+  overlayEdgeOffset: 12,
+  overlayPosition: "top-right",
+  overlayShowOnHover: false,
+  overlayDisabledHosts: [],
+  minMediaSizeBytes: 1048576,
+  filterAdClips: true,
+  showBadgeCount: true,
+  downloadConcurrency: "auto",
+  includeQualityInFilename: true,
+  backendUrl: "http://localhost:3000",
+  uiTheme: "system"
+};
+
+let currentSettings = { ...DEFAULT_SETTINGS };
+
+function getBackendBaseUrl() {
+  return (currentSettings.backendUrl || "http://localhost:3000").replace(/\/+$/, "");
+}
+
+// Which detected stream is the reel currently on screen (see reel-matcher.js)
+let playbackMatches = new Map();
+let playbackSignature = "";
+const cardKey = (video) => video.url || `${video.type}:${video.title || video.pageTitle || 'video'}:${video.resolution || ''}`;
+
 // DOM Elements
 const stateWaiting = document.getElementById("state-waiting");
 const stateDetected = document.getElementById("state-detected");
+const stateSettings = document.getElementById("state-settings");
 const videoList = document.getElementById("video-list");
 const youtubeSection = document.getElementById("youtube-section");
 const youtubeList = document.getElementById("youtube-list");
@@ -62,7 +95,8 @@ async function init() {
   activeTabId = tab.id;
   activeTabUrl = tab.url || "";
 
-  // 1. Initialize backend controls
+  // 1. Initialize settings and backend controls
+  await initSettings();
   if (toggleBackendBtn) {
     toggleBackendBtn.addEventListener("click", handleToggleBackend);
     updateBackendStatusUI();
@@ -95,11 +129,92 @@ async function init() {
   if (waitingDeepScanBtn) waitingDeepScanBtn.addEventListener("click", triggerDeepScan);
 
   setupTabs();
+
+  // Reels feeds preload the next videos; keep checking which one is on screen.
+  refreshPlayingState();
+  setInterval(refreshPlayingState, 1500);
+}
+
+function refreshPlayingState() {
+  if (!activeTabId) return;
+  chrome.tabs.sendMessage(activeTabId, { action: "get_page_videos" }, { frameId: 0 }, (pageInfo) => {
+    if (chrome.runtime.lastError || !pageInfo) return;
+    const cards = currentVideos
+      .filter((v) => v.durationSec)
+      .map((v) => ({ key: cardKey(v), durationSec: v.durationSec }));
+    const matches = matchCardsToPageVideos(cards, pageInfo);
+    const signature = Array.from(matches.entries()).map(([k, m]) => `${k}=${m.state}`).sort().join("|");
+    playbackMatches = matches;
+    if (signature !== playbackSignature) {
+      playbackSignature = signature;
+      if (currentVideos.length > 0) {
+        currentVideos = sortByPlayback(currentVideos, playbackMatches, cardKey);
+        renderVideoCards(currentVideos);
+        return;
+      }
+    }
+    decoratePlaybackCards();
+  });
+}
+
+const PLAYBACK_LABELS = {
+  playing: { text: "▶ Now playing", color: "var(--primary-ink)" },
+  next: { text: "Next reel (preloaded)", color: "var(--text-secondary)" },
+  previous: { text: "Previous reel", color: "var(--text-secondary)" },
+  other: { text: "On this page", color: "var(--text-secondary)" }
+};
+
+// Adds the "Now playing" / "Next reel" label and the real frame of that reel
+// to each card that could be matched to a video on the page.
+function decoratePlaybackCards() {
+  document.querySelectorAll(".video-card").forEach((card) => {
+    const video = card.videoData;
+    const match = video ? playbackMatches.get(cardKey(video)) : null;
+    let badge = card.querySelector(".playback-badge");
+
+    card.classList.toggle("is-playing", !!(match && match.state === "playing"));
+    card.style.opacity = match && match.state !== "playing" && playbackMatches.size > 1 && hasPlayingMatch() ? "0.75" : "";
+
+    if (!match) {
+      if (badge) badge.remove();
+      return;
+    }
+    const label = PLAYBACK_LABELS[match.state];
+    if (!badge) {
+      badge = document.createElement("div");
+      badge.className = "playback-badge";
+            const meta = card.querySelector(".video-meta");
+      if (meta) meta.prepend(badge);
+    }
+    badge.textContent = label.text;
+    badge.style.color = label.color;
+
+    if (match.thumbnail) {
+      const preview = card.querySelector(".video-preview");
+      if (preview) {
+        let img = preview.querySelector(".video-preview-image");
+        if (!img) {
+          img = document.createElement("img");
+          img.className = "video-preview-image";
+          img.alt = "";
+          preview.prepend(img);
+        }
+        if (img.src !== match.thumbnail) img.src = match.thumbnail;
+        img.style.display = "";
+      }
+    }
+  });
+}
+
+function hasPlayingMatch() {
+  for (const m of playbackMatches.values()) if (m.state === "playing") return true;
+  return false;
 }
 
 function setupTabs() {
   const tabSniff = document.getElementById("tab-sniff");
   const tabYtdlp = document.getElementById("tab-ytdlp");
+  const tabSettings = document.getElementById("tab-settings");
   
   if (!tabSniff || !tabYtdlp) return;
   
@@ -110,6 +225,12 @@ function setupTabs() {
   tabYtdlp.addEventListener("click", () => {
     switchTab("ytdlp");
   });
+
+  if (tabSettings) {
+    tabSettings.addEventListener("click", () => {
+      switchTab("settings");
+    });
+  }
   
   setTimeout(updateTabIndicator, 100);
   window.addEventListener("resize", updateTabIndicator);
@@ -120,16 +241,17 @@ function switchTab(tabName) {
   
   const tabSniff = document.getElementById("tab-sniff");
   const tabYtdlp = document.getElementById("tab-ytdlp");
+  const tabSettings = document.getElementById("tab-settings");
   
-  if (tabName === "sniff") {
-    tabSniff.classList.add("active");
-    tabYtdlp.classList.remove("active");
-  } else {
-    tabYtdlp.classList.add("active");
-    tabSniff.classList.remove("active");
-  }
+  if (tabSniff) tabSniff.classList.toggle("active", tabName === "sniff");
+  if (tabYtdlp) tabYtdlp.classList.toggle("active", tabName === "ytdlp");
+  if (tabSettings) tabSettings.classList.toggle("active", tabName === "settings");
   
   updateTabIndicator();
+  if (tabName === "settings") {
+    showState("settings");
+    return;
+  }
   updateViewSections();
   renderVideoCards(currentVideos);
 }
@@ -138,12 +260,8 @@ function updateTabIndicator() {
   const indicator = document.querySelector('.tab-indicator-line');
   if (!indicator) return;
   
-  if (activeTab === "sniff") {
-    indicator.style.left = "0%";
-  } else {
-    indicator.style.left = "50%";
-  }
-  indicator.style.width = "50%";
+  const index = activeTab === "ytdlp" ? 1 : (activeTab === "settings" ? 2 : 0);
+  indicator.style.transform = `translateX(${index * 100}%)`;
 }
 
 function updateViewSections() {
@@ -151,8 +269,8 @@ function updateViewSections() {
   const genericSection = document.getElementById("generic-section");
   const detectedCountEl = document.getElementById("detected-count");
   
-  const backendCount = currentVideos.filter(v => v.type === "youtube" || v.type === "spotify" || v.type === "ytdlp").length;
-  const genericCount = currentVideos.filter(v => !(v.type === "youtube" || v.type === "spotify" || v.type === "ytdlp")).length;
+  const backendCount = currentVideos.filter(v => (v.hasAudio !== false || v.audioUrl) && (v.type === "youtube" || v.type === "spotify" || v.type === "ytdlp")).length;
+  const genericCount = currentVideos.filter(v => (v.hasAudio !== false || v.audioUrl) && !(v.type === "youtube" || v.type === "spotify" || v.type === "ytdlp")).length;
   
   if (activeTab === "sniff") {
     if (youtubeSection) youtubeSection.style.display = "none";
@@ -221,7 +339,7 @@ function refreshVideoList() {
       activeTabUrl = tab.url || "";
     }
     chrome.runtime.sendMessage({ action: "get_detected_videos", tabId: activeTabId }, async (response) => {
-      let videos = response?.videos || [];
+      let videos = (response?.videos || []).filter(v => v.hasAudio !== false || v.audioUrl);
       
       const isSpotify = activeTabUrl && activeTabUrl.includes("spotify.com");
       const isYoutube = activeTabUrl && (activeTabUrl.includes("youtube.com") || activeTabUrl.includes("youtu.be"));
@@ -261,7 +379,7 @@ function refreshVideoList() {
       } else if (activeTabUrl && !isSpotify && !isYoutube && !videos.some(v => v.type === "ytdlp")) {
         isSearchingYtdlp = true;
         renderVideoCards(currentVideos);
-        fetch(`http://localhost:3000/api/check-support?url=${encodeURIComponent(activeTabUrl)}`)
+        fetch(`${getBackendBaseUrl()}/api/check-support?url=${encodeURIComponent(activeTabUrl)}`)
           .then(res => res.json())
           .then(data => {
             isSearchingYtdlp = false;
@@ -302,7 +420,7 @@ function refreshVideoList() {
       }
 
       if (videos.length > 0) {
-        const sortedVideos = sortVideosBySize(videos);
+        const sortedVideos = sortByPlayback(sortVideosBySize(videos), playbackMatches, cardKey);
         currentVideos = sortedVideos;
         renderVideoCards(sortedVideos);
       } else {
@@ -320,8 +438,15 @@ function refreshVideoList() {
 function showState(state) {
   stateWaiting.classList.add("hidden");
   stateDetected.classList.add("hidden");
+  if (stateSettings) stateSettings.classList.add("hidden");
 
   const appMain = document.querySelector(".app-main");
+
+  if (activeTab === "settings" || state === "settings") {
+    if (stateSettings) stateSettings.classList.remove("hidden");
+    if (appMain) appMain.style.overflowY = "auto";
+    return;
+  }
 
   if (state === "waiting") {
     if (isSearchingYtdlp && activeTab === "ytdlp") {
@@ -375,6 +500,7 @@ function getSortableSizeBytes(video) {
 // Renders HLS streams at the top and direct media links below
 function renderVideoCards(videos) {
   console.log("[Popup] renderVideoCards called. Videos:", videos);
+  videos = (videos || []).filter(v => v.hasAudio !== false || v.audioUrl);
   
   if (!videos || videos.length === 0) {
     videoList.innerHTML = "";
@@ -441,7 +567,7 @@ function renderVideoCards(videos) {
         badgeText = "HLS";
       }
       const errorIndicator = video.parseError 
-        ? `<div style="font-size: 10px; color: #ef4444; margin-top: 2px; font-weight: 500;">⚠️ Parse failed: ${video.parseError}</div>`
+        ? `<div style="font-size: 10px; color: var(--danger-ink); margin-top: 2px; font-weight: 500;">⚠️ Parse failed: ${video.parseError}</div>`
         : "";
       
       let badgeHtml = '';
@@ -518,10 +644,7 @@ function renderVideoCards(videos) {
           </div>
           <div class="card-actions" style="display: flex; gap: 8px; width: 100%;">
             <button class="btn btn-primary download-combined-btn" style="flex: 1; font-size: 11px; padding: 6px 12px; border-radius: 6px; font-weight: 600;">
-              Merge + Audio
-            </button>
-            <button class="btn btn-secondary download-video-btn" style="flex: 1; font-size: 11px; padding: 6px 12px; border-radius: 6px; font-weight: 600; border: 1px solid rgba(255, 255, 255, 0.15);">
-              Video Only
+              ${downloadText}
             </button>
             <button class="btn btn-secondary download-ytdlp-btn" style="width: 32px; height: 28px; display: flex; align-items: center; justify-content: center; padding: 0; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.15); background: rgba(255, 255, 255, 0.05); color: var(--text-secondary); cursor: pointer;" title="Download with yt-dlp (Backend)">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -536,10 +659,6 @@ function renderVideoCards(videos) {
         card.querySelector(".download-combined-btn").addEventListener("click", (e) => {
           e.stopPropagation();
           startCombinedMediaDownload(card.videoData);
-        });
-        card.querySelector(".download-video-btn").addEventListener("click", (e) => {
-          e.stopPropagation();
-          startDirectDownload(card.videoData);
         });
         card.querySelector(".download-ytdlp-btn").addEventListener("click", (e) => {
           e.stopPropagation();
@@ -748,6 +867,7 @@ function renderVideoCards(videos) {
   }
 
   updateViewSections();
+  decoratePlaybackCards();
 }
 
 function createPreviewMarkup(video) {
@@ -764,7 +884,7 @@ function createPreviewMarkup(video) {
   `;
   if (video.type === "spotify") {
     fallbackIcon = `
-      <svg viewBox="0 0 24 24" fill="none" stroke="#1DB954" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M9 18V5l12-2v13"></path>
         <circle cx="6" cy="18" r="3"></circle>
         <circle cx="18" cy="16" r="3"></circle>
@@ -998,7 +1118,7 @@ async function handleMultiQualityCardClick(video) {
 
       qualityOptions.innerHTML = "<div class='state-desc' style='padding: 20px 0; text-align: center; font-size: 12px; color: var(--text-secondary);'>Analyzing available qualities...</div>";
       const targetUrl = video.url || activeTabUrl;
-      fetch(`http://localhost:3000/api/youtube-formats?url=${encodeURIComponent(targetUrl)}`)
+      fetch(`${getBackendBaseUrl()}/api/youtube-formats?url=${encodeURIComponent(targetUrl)}`)
         .then(res => {
           if (!res.ok) throw new Error("HTTP error " + res.status);
           return res.json();
@@ -1065,7 +1185,7 @@ async function handleMultiQualityCardClick(video) {
 
         const divider = document.createElement("div");
         divider.style.margin = "10px 0";
-        divider.style.borderTop = "1px solid rgba(255, 255, 255, 0.1)";
+        divider.style.borderTop = "1px solid var(--divider)";
         qualityOptions.appendChild(divider);
 
         createModalOptionButton("Download via yt-dlp", "Backend", "Fast & Muxed", () => {
@@ -1092,7 +1212,7 @@ function fallbackHlsDownload(video) {
   
   const divider = document.createElement("div");
   divider.style.margin = "10px 0";
-  divider.style.borderTop = "1px solid rgba(255, 255, 255, 0.1)";
+  divider.style.borderTop = "1px solid var(--divider)";
   qualityOptions.appendChild(divider);
 
   createModalOptionButton("Download via yt-dlp", "Backend", "Fast & Muxed", () => {
@@ -1337,20 +1457,26 @@ chrome.runtime.onMessage.addListener((message) => {
   }
 });
 
+function setBackendLabel(text) {
+  const label = toggleBackendBtn && toggleBackendBtn.querySelector(".backend-label");
+  if (label) label.textContent = text;
+  else if (toggleBackendBtn) toggleBackendBtn.textContent = text;
+}
+
 function updateBackendStatusUI() {
   if (!backendStatusDot || !toggleBackendBtn) return;
   chrome.runtime.sendMessage({ action: "get_backend_status" }, (response) => {
     const running = response && response.running;
     if (running) {
-      backendStatusDot.style.background = "#2ecc71"; // green
-      toggleBackendBtn.innerText = "Stop Backend (Port 3000)";
-      toggleBackendBtn.style.background = "rgba(46, 204, 113, 0.15)";
-      toggleBackendBtn.style.borderColor = "rgba(46, 204, 113, 0.3)";
+      backendStatusDot.classList.add("on");
+      setBackendLabel("Stop Backend");
+      toggleBackendBtn.title = "Local backend running on port 3000";
+      toggleBackendBtn.classList.add("on");
     } else {
-      backendStatusDot.style.background = "#ff4d4d"; // red
-      toggleBackendBtn.innerText = "Start Backend";
-      toggleBackendBtn.style.background = "rgba(255, 255, 255, 0.08)";
-      toggleBackendBtn.style.borderColor = "rgba(255, 255, 255, 0.15)";
+      backendStatusDot.classList.remove("on");
+      setBackendLabel("Start Backend");
+      toggleBackendBtn.title = "Start the local yt-dlp backend";
+      toggleBackendBtn.classList.remove("on");
     }
     toggleBackendBtn.disabled = false;
   });
@@ -1364,7 +1490,7 @@ function handleToggleBackend() {
     const running = response && response.running;
     const action = running ? "stop_backend" : "start_backend";
     
-    toggleBackendBtn.innerText = running ? "Stopping..." : "Starting...";
+    setBackendLabel(running ? "Stopping..." : "Starting...");
     
     chrome.runtime.sendMessage({ action }, (res) => {
       if (res && !res.success && res.error) {
@@ -1373,6 +1499,386 @@ function handleToggleBackend() {
       setTimeout(updateBackendStatusUI, 500);
     });
   });
+}
+
+// ------------------------------------------------------------- Settings
+let savedPillTimer = null;
+function showSavedIndicator(label = "Saved") {
+  const pill = document.getElementById("settings-saved-pill");
+  if (!pill) return;
+  pill.textContent = label;
+  pill.classList.remove("hidden");
+  clearTimeout(savedPillTimer);
+  savedPillTimer = setTimeout(() => pill.classList.add("hidden"), 1400);
+}
+
+function saveSettingsPatch(patch, feedbackLabel = "Saved") {
+  Object.assign(currentSettings, patch);
+  chrome.storage.local.set(patch, () => {
+    showSavedIndicator(feedbackLabel);
+  });
+}
+
+function getCurrentTabHostname() {
+  try {
+    const u = new URL(activeTabUrl);
+    if (u.protocol === "http:" || u.protocol === "https:") return u.hostname;
+  } catch (e) {}
+  return null;
+}
+
+const PREVIEW_ICON_PATHS = {
+  tray: `<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line>`,
+  arrow: `<line x1="12" y1="4" x2="12" y2="19"></line><polyline points="6 13 12 19 18 13"></polyline>`,
+  circle: `<circle cx="12" cy="12" r="9.5"></circle><polyline points="8.5 12 12 15.5 15.5 12"></polyline><line x1="12" y1="8.5" x2="12" y2="15.5"></line>`
+};
+
+function updateButtonPreview(settings = currentSettings) {
+  const px = Math.max(24, Math.min(56, Number(settings.overlayButtonSize) || 34));
+  const showBg = settings.overlayShowBg !== false;
+  const iconStyle = PREVIEW_ICON_PATHS[settings.overlayIconStyle] ? settings.overlayIconStyle : "tray";
+  const iconColor = settings.overlayIconColor || "auto";
+  const opacityPct = Math.max(30, Math.min(100, Number(settings.overlayOpacity) || 100));
+  const edgeOffset = Math.max(4, Math.min(32, Number(settings.overlayEdgeOffset) || 12));
+
+  const valueEl = document.getElementById("setting-button-size-value");
+  const opacityValEl = document.getElementById("setting-opacity-value");
+  const edgeValEl = document.getElementById("setting-edge-offset-value");
+  const previewEl = document.getElementById("setting-button-size-preview");
+  const sliderEl = document.getElementById("setting-overlay-size");
+  const opacitySliderEl = document.getElementById("setting-overlay-opacity");
+  const edgeSliderEl = document.getElementById("setting-overlay-edge-offset");
+
+  if (valueEl) valueEl.textContent = `${px}px`;
+  if (opacityValEl) opacityValEl.textContent = `${opacityPct}%`;
+  if (edgeValEl) edgeValEl.textContent = `${edgeOffset}px`;
+  if (sliderEl && Number(sliderEl.value) !== px) sliderEl.value = String(px);
+  if (opacitySliderEl && Number(opacitySliderEl.value) !== opacityPct) opacitySliderEl.value = String(opacityPct);
+  if (edgeSliderEl && Number(edgeSliderEl.value) !== edgeOffset) edgeSliderEl.value = String(edgeOffset);
+
+  if (previewEl) {
+    previewEl.style.width = `${px}px`;
+    previewEl.style.height = `${px}px`;
+    previewEl.style.opacity = String(opacityPct / 100);
+    previewEl.classList.toggle("no-bg", !showBg);
+    previewEl.classList.toggle("ink-dark", iconColor === "dark");
+    const iconSvg = previewEl.querySelector("svg");
+    if (iconSvg) {
+      const iconPx = Math.max(10, Math.round(px * 0.44));
+      iconSvg.style.width = `${iconPx}px`;
+      iconSvg.style.height = `${iconPx}px`;
+      iconSvg.innerHTML = PREVIEW_ICON_PATHS[iconStyle];
+    }
+  }
+
+  document.querySelectorAll("[data-size-preset]").forEach((btn) => {
+    btn.classList.toggle("on", Number(btn.dataset.sizePreset) === px);
+  });
+}
+
+function setSegValue(containerId, value) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  const targetVal = String(value);
+  container.querySelectorAll(".choice-btn").forEach((btn) => {
+    const active = btn.dataset.value === targetVal;
+    btn.classList.toggle("on", active);
+    btn.setAttribute("aria-checked", String(active));
+  });
+}
+
+function renderHiddenHosts(hosts) {
+  const listEl = document.getElementById("setting-hidden-hosts-list");
+  const toggleBtn = document.getElementById("setting-toggle-current-site-btn");
+  const descEl = document.getElementById("setting-current-site-desc");
+  const cleanHosts = Array.isArray(hosts) ? hosts : [];
+
+  const currentHost = getCurrentTabHostname();
+  if (toggleBtn && descEl) {
+    if (currentHost) {
+      const isHidden = cleanHosts.includes(currentHost);
+      toggleBtn.classList.remove("hidden");
+      toggleBtn.textContent = isHidden ? `Restore ${currentHost.replace(/^www\./, "")}` : `Hide on ${currentHost.replace(/^www\./, "")}`;
+      descEl.textContent = isHidden ? `Button is hidden on ${currentHost}` : "Manage sites where the button is hidden";
+    } else {
+      toggleBtn.classList.add("hidden");
+      descEl.textContent = "Manage sites where the button is hidden";
+    }
+  }
+
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  if (cleanHosts.length === 0) {
+    const empty = document.createElement("span");
+    empty.className = "hidden-hosts-empty";
+    empty.textContent = "No hidden sites";
+    listEl.appendChild(empty);
+    return;
+  }
+
+  cleanHosts.forEach((host) => {
+    const chip = document.createElement("span");
+    chip.className = "host-chip";
+    const label = document.createElement("span");
+    label.textContent = host.replace(/^www\./, "");
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "host-chip-remove";
+    removeBtn.title = `Restore button on ${host}`;
+    removeBtn.setAttribute("aria-label", `Restore button on ${host}`);
+    removeBtn.textContent = "×";
+    removeBtn.addEventListener("click", () => {
+      const next = (currentSettings.overlayDisabledHosts || []).filter((h) => h !== host);
+      saveSettingsPatch({ overlayDisabledHosts: next });
+      renderHiddenHosts(next);
+    });
+    chip.appendChild(label);
+    chip.appendChild(removeBtn);
+    listEl.appendChild(chip);
+  });
+}
+
+function syncSettingsUI(settings) {
+  const overlayEnabledEl = document.getElementById("setting-overlay-enabled");
+  const overlayShowBgEl = document.getElementById("setting-overlay-show-bg");
+  const overlayHoverEl = document.getElementById("setting-overlay-hover");
+  const filterAdsEl = document.getElementById("setting-filter-ads");
+  const showBadgeEl = document.getElementById("setting-show-badge");
+  const qualityFilenameEl = document.getElementById("setting-quality-filename");
+  const backendUrlEl = document.getElementById("setting-backend-url");
+
+  if (overlayEnabledEl) overlayEnabledEl.checked = settings.overlayEnabled !== false;
+  if (overlayShowBgEl) overlayShowBgEl.checked = settings.overlayShowBg !== false;
+  if (overlayHoverEl) overlayHoverEl.checked = !!settings.overlayShowOnHover;
+  if (filterAdsEl) filterAdsEl.checked = settings.filterAdClips !== false;
+  if (showBadgeEl) showBadgeEl.checked = settings.showBadgeCount !== false;
+  if (qualityFilenameEl) qualityFilenameEl.checked = settings.includeQualityInFilename !== false;
+  if (backendUrlEl && document.activeElement !== backendUrlEl) {
+    backendUrlEl.value = settings.backendUrl || DEFAULT_SETTINGS.backendUrl;
+  }
+
+  updateButtonPreview(settings);
+  setSegValue("setting-icon-style", settings.overlayIconStyle || "tray");
+  setSegValue("setting-icon-color", settings.overlayIconColor || "auto");
+  setSegValue("setting-overlay-position", settings.overlayPosition || "top-right");
+  setSegValue("setting-min-size", settings.minMediaSizeBytes ?? 1048576);
+  setSegValue("setting-concurrency", settings.downloadConcurrency ?? "auto");
+  setSegValue("setting-theme", settings.uiTheme || "system");
+  renderHiddenHosts(settings.overlayDisabledHosts);
+}
+
+function bindChoiceSeg(containerId, onSelect) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  container.addEventListener("click", (e) => {
+    const btn = e.target.closest(".choice-btn");
+    if (!btn) return;
+    onSelect(btn.dataset.value);
+  });
+}
+
+async function initSettings() {
+  const loaded = await chrome.storage.local.get(DEFAULT_SETTINGS);
+  currentSettings = { ...DEFAULT_SETTINGS, ...loaded };
+  syncSettingsUI(currentSettings);
+
+  const overlayEnabledEl = document.getElementById("setting-overlay-enabled");
+  const overlayShowBgEl = document.getElementById("setting-overlay-show-bg");
+  const overlayHoverEl = document.getElementById("setting-overlay-hover");
+  const sliderEl = document.getElementById("setting-overlay-size");
+  const opacitySliderEl = document.getElementById("setting-overlay-opacity");
+  const edgeSliderEl = document.getElementById("setting-overlay-edge-offset");
+  const filterAdsEl = document.getElementById("setting-filter-ads");
+  const showBadgeEl = document.getElementById("setting-show-badge");
+  const qualityFilenameEl = document.getElementById("setting-quality-filename");
+  const toggleSiteBtn = document.getElementById("setting-toggle-current-site-btn");
+  const backendUrlInput = document.getElementById("setting-backend-url");
+  const backendUrlSaveBtn = document.getElementById("setting-backend-url-save");
+  const clearTabBtn = document.getElementById("setting-clear-tab-btn");
+  const resetBtn = document.getElementById("setting-reset-btn");
+
+  if (overlayEnabledEl) {
+    overlayEnabledEl.addEventListener("change", () => {
+      saveSettingsPatch({ overlayEnabled: overlayEnabledEl.checked });
+    });
+  }
+
+  if (overlayShowBgEl) {
+    overlayShowBgEl.addEventListener("change", () => {
+      currentSettings.overlayShowBg = overlayShowBgEl.checked;
+      updateButtonPreview(currentSettings);
+      saveSettingsPatch({ overlayShowBg: overlayShowBgEl.checked });
+    });
+  }
+
+  const bindRangeSetting = (inputEl, key) => {
+    if (!inputEl) return;
+    let timer = null;
+    inputEl.addEventListener("input", () => {
+      const val = Number(inputEl.value);
+      currentSettings[key] = val;
+      updateButtonPreview(currentSettings);
+      clearTimeout(timer);
+      timer = setTimeout(() => saveSettingsPatch({ [key]: val }), 50);
+    });
+    inputEl.addEventListener("change", () => {
+      clearTimeout(timer);
+      const val = Number(inputEl.value);
+      currentSettings[key] = val;
+      updateButtonPreview(currentSettings);
+      saveSettingsPatch({ [key]: val });
+    });
+  };
+
+  bindRangeSetting(sliderEl, "overlayButtonSize");
+  bindRangeSetting(opacitySliderEl, "overlayOpacity");
+  bindRangeSetting(edgeSliderEl, "overlayEdgeOffset");
+
+  document.querySelectorAll("[data-size-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const size = Number(btn.dataset.sizePreset);
+      currentSettings.overlayButtonSize = size;
+      updateButtonPreview(currentSettings);
+      saveSettingsPatch({ overlayButtonSize: size });
+    });
+  });
+
+  bindChoiceSeg("setting-icon-style", (val) => {
+    currentSettings.overlayIconStyle = val;
+    setSegValue("setting-icon-style", val);
+    updateButtonPreview(currentSettings);
+    saveSettingsPatch({ overlayIconStyle: val });
+  });
+
+  bindChoiceSeg("setting-icon-color", (val) => {
+    currentSettings.overlayIconColor = val;
+    setSegValue("setting-icon-color", val);
+    updateButtonPreview(currentSettings);
+    saveSettingsPatch({ overlayIconColor: val });
+  });
+
+  bindChoiceSeg("setting-overlay-position", (val) => {
+    setSegValue("setting-overlay-position", val);
+    saveSettingsPatch({ overlayPosition: val });
+  });
+
+  if (overlayHoverEl) {
+    overlayHoverEl.addEventListener("change", () => {
+      saveSettingsPatch({ overlayShowOnHover: overlayHoverEl.checked });
+    });
+  }
+
+  if (toggleSiteBtn) {
+    toggleSiteBtn.addEventListener("click", () => {
+      const host = getCurrentTabHostname();
+      if (!host) return;
+      const set = new Set(currentSettings.overlayDisabledHosts || []);
+      if (set.has(host)) set.delete(host);
+      else set.add(host);
+      const next = Array.from(set);
+      saveSettingsPatch({ overlayDisabledHosts: next });
+      renderHiddenHosts(next);
+    });
+  }
+
+  bindChoiceSeg("setting-min-size", (val) => {
+    const bytes = Number(val);
+    setSegValue("setting-min-size", bytes);
+    saveSettingsPatch({ minMediaSizeBytes: bytes });
+  });
+
+  if (filterAdsEl) {
+    filterAdsEl.addEventListener("change", () => {
+      saveSettingsPatch({ filterAdClips: filterAdsEl.checked });
+    });
+  }
+
+  if (showBadgeEl) {
+    showBadgeEl.addEventListener("change", () => {
+      saveSettingsPatch({ showBadgeCount: showBadgeEl.checked });
+    });
+  }
+
+  bindChoiceSeg("setting-concurrency", (val) => {
+    const parsed = val === "auto" ? "auto" : Number(val);
+    setSegValue("setting-concurrency", parsed);
+    saveSettingsPatch({ downloadConcurrency: parsed });
+  });
+
+  if (qualityFilenameEl) {
+    qualityFilenameEl.addEventListener("change", () => {
+      saveSettingsPatch({ includeQualityInFilename: qualityFilenameEl.checked });
+    });
+  }
+
+  const saveBackendUrl = () => {
+    if (!backendUrlInput) return;
+    const raw = backendUrlInput.value.trim().replace(/\/+$/, "");
+    try {
+      const parsed = new URL(raw || DEFAULT_SETTINGS.backendUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error("URL must use http:// or https://");
+      }
+      const clean = parsed.origin;
+      backendUrlInput.value = clean;
+      saveSettingsPatch({ backendUrl: clean });
+      updateBackendStatusUI();
+    } catch (e) {
+      showCustomAlert("Please enter a valid http:// or https:// backend URL (for example, http://localhost:3000).");
+    }
+  };
+
+  if (backendUrlSaveBtn) backendUrlSaveBtn.addEventListener("click", saveBackendUrl);
+  if (backendUrlInput) {
+    backendUrlInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        saveBackendUrl();
+      }
+    });
+  }
+
+  bindChoiceSeg("setting-theme", (val) => {
+    setSegValue("setting-theme", val);
+    localStorage.setItem("uiTheme", val);
+    saveSettingsPatch({ uiTheme: val });
+  });
+
+  if (clearTabBtn) {
+    clearTabBtn.addEventListener("click", () => {
+      if (!activeTabId) return;
+      chrome.runtime.sendMessage({ action: "clear_video_registry", tabId: activeTabId }, () => {
+        currentVideos = [];
+        showSavedIndicator("Cleared");
+      });
+    });
+  }
+
+  if (resetBtn) {
+    resetBtn.addEventListener("click", () => {
+      localStorage.setItem("uiTheme", DEFAULT_SETTINGS.uiTheme);
+      currentSettings = { ...DEFAULT_SETTINGS };
+      chrome.storage.local.set(DEFAULT_SETTINGS, () => {
+        syncSettingsUI(currentSettings);
+        updateBackendStatusUI();
+        showSavedIndicator("Reset");
+      });
+    });
+  }
+
+  if (chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      let changed = false;
+      for (const key of Object.keys(DEFAULT_SETTINGS)) {
+        if (changes[key]) {
+          currentSettings[key] = changes[key].newValue;
+          changed = true;
+        }
+      }
+      if (changed) syncSettingsUI(currentSettings);
+    });
+  }
 }
 
 // Run

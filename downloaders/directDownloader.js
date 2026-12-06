@@ -269,7 +269,19 @@ export class DirectMediaDownloader {
     this.downloadedBytes = 0;
     this.completedChunksCount = 0;
     this.downloadStartTime = Date.now();
+    this.concurrencyMode = "auto";
     this.concurrencyLimit = 3;
+
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+      try {
+        const stored = await chrome.storage.local.get({ downloadConcurrency: "auto" });
+        const mode = stored.downloadConcurrency;
+        if (mode === 1 || mode === 3 || mode === 5) {
+          this.concurrencyMode = mode;
+          this.concurrencyLimit = mode;
+        }
+      } catch (e) {}
+    }
 
     const queue = [];
     for (let i = 0; i < totalChunks; i++) {
@@ -301,7 +313,7 @@ export class DirectMediaDownloader {
           this.onProgress({ percentage, downloadedBytes: this.downloadedBytes, totalBytes: contentLength });
           
           // Adaptive concurrency evaluation
-          if (this.completedChunksCount >= 2) {
+          if (this.concurrencyMode === "auto" && this.completedChunksCount >= 2) {
             const elapsedSec = (Date.now() - this.downloadStartTime) / 1000;
             const speed = this.downloadedBytes / (elapsedSec || 1);
             

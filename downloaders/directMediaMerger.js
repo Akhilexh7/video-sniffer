@@ -37,7 +37,12 @@ export class DirectMediaMerger {
       if (!this.onProgress) return;
       const totalBytes = videoBytes + audioBytes;
       const totalExpectedBytes = videoTotalBytes + audioTotalBytes;
-      const percentage = Math.round((videoProgress + audioProgress) / 2);
+      // Weight by bytes once both sizes are known (audio is usually ~10% of the
+      // total); before that, assume the same split instead of a 50/50 average,
+      // which made the bar leap ahead when the small audio file finished.
+      const percentage = (videoTotalBytes > 0 && audioTotalBytes > 0)
+        ? Math.round((totalBytes / totalExpectedBytes) * 100)
+        : Math.round(videoProgress * 0.9 + audioProgress * 0.1);
       this.onProgress({
         percentage,
         downloadedBytes: totalBytes,

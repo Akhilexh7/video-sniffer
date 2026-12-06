@@ -8,6 +8,20 @@ const MEDIA_URL_PATTERN = /\.(m3u8|mpd|mp4|webm|mkv|flv|avi|mov|3gp)(?:[?#][^\s"
 const ABSOLUTE_MEDIA_URL_REGEX = /(?:https?:)?\/\/[^\s"'<>\\]+?\.(?:m3u8|mpd|mp4|webm|mkv|flv|avi|mov|3gp)(?:[?#][^\s"'<>\\]*)?/gi;
 const RELATIVE_MEDIA_URL_REGEX = /(?:\/|\.\.?\/)[^\s"'<>\\]+?\.(?:m3u8|mpd|mp4|webm|mkv|flv|avi|mov|3gp)(?:[?#][^\s"'<>\\]*)?/gi;
 const observedVideoElements = new WeakSet();
+let filterAdClips = true;
+
+if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+  chrome.storage.local.get({ filterAdClips: true }, (data) => {
+    filterAdClips = data.filterAdClips !== false;
+  });
+  if (chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === "local" && changes.filterAdClips) {
+        filterAdClips = changes.filterAdClips.newValue !== false;
+      }
+    });
+  }
+}
 
 // Scan the page for video elements and sources
 function scanPageForVideos() {
@@ -75,22 +89,24 @@ function handleVideoElement(video) {
   const checkAndReport = () => {
     const isInsta = isInstagramHost();
 
-    // Skip silent looping previews (e.g. video thumbnails on hover), except on Instagram
-    if (!isInsta && video.loop && video.muted && !video.controls) {
-      console.log("[Detector] Skipping muted looping preview video tag.");
-      return;
-    }
+    if (filterAdClips) {
+      // Skip silent looping previews (e.g. video thumbnails on hover), except on Instagram
+      if (!isInsta && video.loop && video.muted && !video.controls) {
+        console.log("[Detector] Skipping muted looping preview video tag.");
+        return;
+      }
 
-    // Skip tiny preview cards or ad players (width/height under 200px)
-    if (video.offsetWidth > 0 && video.offsetWidth < 200) {
-      console.log("[Detector] Skipping small preview thumbnail video tag.");
-      return;
-    }
+      // Skip tiny preview cards or ad players (width/height under 200px)
+      if (video.offsetWidth > 0 && video.offsetWidth < 200) {
+        console.log("[Detector] Skipping small preview thumbnail video tag.");
+        return;
+      }
 
-    // Skip short previews (under 8 seconds duration), except on Instagram
-    if (!isInsta && video.duration && video.duration < 8) {
-      console.log("[Detector] Skipping likely preview (duration < 8s).");
-      return;
+      // Skip short previews (under 8 seconds duration), except on Instagram
+      if (!isInsta && video.duration && video.duration < 8) {
+        console.log("[Detector] Skipping likely preview (duration < 8s).");
+        return;
+      }
     }
 
     if (video.src) {
@@ -698,6 +714,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const video = document.querySelector("video");
     sendResponse({ duration: video ? video.duration : 0 });
     return true;
+  } else if (message.action === "get_page_videos") {
+    // Only the top frame answers; Instagram/Facebook players live there.
+    if (window !== window.top) return false;
+    sendResponse(describePageVideos());
+    return true;
   } else if (message.action === "run_deep_scan") {
     runDeepScan().then((res) => sendResponse(res));
     return true; // Keep channel open for async response
@@ -719,6 +740,66 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   return true;
 });
+
+// Describes every <video> on the page so the popup can tell which detected
+// stream is the reel on screen.  Sites like Instagram preload the next 2-3
+// reels, so several streams are detected at once; their durations tell them
+// apart, and the element's position tells which one is playing.
+function describePageVideos() {
+  const viewportH = window.innerHeight || document.documentElement.clientHeight || 0;
+  const viewportW = window.innerWidth || document.documentElement.clientWidth || 0;
+  const items = [];
+
+  document.querySelectorAll("video").forEach((video) => {
+    const duration = video.duration;
+    if (!isFinite(duration) || duration <= 0) return;
+
+    const rect = video.getBoundingClientRect();
+    const visibleH = Math.max(0, Math.min(rect.bottom, viewportH) - Math.max(rect.top, 0));
+    const visibleW = Math.max(0, Math.min(rect.right, viewportW) - Math.max(rect.left, 0));
+    const area = rect.width * rect.height;
+    const visibleRatio = area > 0 ? (visibleH * visibleW) / area : 0;
+
+    items.push({
+      duration,
+      currentTime: video.currentTime || 0,
+      paused: video.paused,
+      visibleRatio,
+      top: rect.top + window.scrollY,
+      left: rect.left + window.scrollX,
+      thumbnail: snapshotVideo(video)
+    });
+  });
+
+  // The playing reel: visible and not paused; otherwise the most visible one.
+  let playingIndex = -1;
+  let bestScore = 0;
+  items.forEach((item, i) => {
+    const score = item.visibleRatio * (item.paused ? 1 : 2);
+    if (item.visibleRatio > 0.3 && score > bestScore) {
+      bestScore = score;
+      playingIndex = i;
+    }
+  });
+
+  return { videos: items, playingIndex };
+}
+
+function snapshotVideo(video) {
+  try {
+    if (video.readyState < 2 || !video.videoWidth) return video.poster || null;
+    const width = 160;
+    const height = Math.round((video.videoHeight / video.videoWidth) * width) || 90;
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    canvas.getContext("2d").drawImage(video, 0, 0, width, height);
+    return canvas.toDataURL("image/jpeg", 0.6);
+  } catch (e) {
+    // Cross-origin video without CORS taints the canvas.
+    return video.poster || null;
+  }
+}
 
 const frameQueue = [];
 let activeFrameCaptures = 0;
@@ -1081,7 +1162,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     const isSameOrigin = requestOrigin === pageOrigin;
-    const isKnownCdn = /googlevideo\.com|cdninstagram\.com|phncdn\.com/.test(requestOrigin);
+    const isKnownCdn = /googlevideo\.com|cdninstagram\.com|fbcdn\.net|phncdn\.com/.test(requestOrigin);
 
     if (!isSameOrigin && !isKnownCdn) {
       console.warn("[Proxy Fetch] Rejected — origin not allowlisted:", requestOrigin);

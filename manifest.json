@@ -34,6 +34,12 @@
       "run_at": "document_start"
     },
     {
+      "matches": ["<all_urls>"],
+      "js": ["overlay.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
       "matches": ["*://*.youtube.com/*"],
       "js": ["youtube-main.js"],
       "run_at": "document_start",

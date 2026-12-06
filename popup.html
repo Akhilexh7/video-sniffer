@@ -5,11 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>unv-downloader</title>
   <link rel="stylesheet" href="styles.css">
+  <script src="theme.js"></script>
 </head>
 <body>
   <div class="app-container">
     <!-- Header -->
-    <header class="app-header" style="display: flex; justify-content: space-between; align-items: center;">
+    <header class="app-header">
       <div class="logo-area">
         <svg class="logo-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
@@ -18,9 +19,17 @@
         </svg>
         <h1 class="logo-title">unv-<span>downloader</span></h1>
       </div>
-      <div class="backend-controls" style="display: flex; align-items: center; gap: 8px;">
-        <span id="backend-status-dot" style="width: 8px; height: 8px; border-radius: 50%; background: #ff4d4d; display: inline-block; transition: background 0.3s;"></span>
-        <button id="toggle-backend-btn" class="btn btn-secondary btn-sm" style="font-size: 10px; padding: 4px 8px; border-radius: 4px; background: rgba(255,255,255,0.08); color: var(--text-primary); border: 1px solid rgba(255,255,255,0.15); cursor: pointer; transition: all 0.2s;">Start Backend</button>
+      <div class="header-controls">
+        <div class="seg theme-switch" role="radiogroup" aria-label="Theme">
+          <div class="seg-thumb"></div>
+          <button type="button" role="radio" data-theme-choice="dark" title="Dark" aria-label="Dark theme">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+          </button>
+          <button type="button" role="radio" data-theme-choice="light" title="Light" aria-label="Light theme">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path></svg>
+          </button>
+        </div>
+        <button id="toggle-backend-btn" class="backend-pill" type="button"><span id="backend-status-dot" class="status-dot"></span><span class="backend-label">Start Backend</span></button>
       </div>
     </header>
 
@@ -31,6 +40,9 @@
       </div>
       <div class="tab-item" id="tab-ytdlp">
         <span class="tab-label">yt-dlp</span>
+      </div>
+      <div class="tab-item" id="tab-settings">
+        <span class="tab-label">Settings</span>
       </div>
       <div class="tab-indicator-line"></div>
     </nav>
@@ -68,13 +80,13 @@
         </div>
         <h2 class="state-title">Scanning Webpage...</h2>
         <p class="state-desc">Play or refresh the video on the page if it is not detected automatically.</p>
-        <button id="waiting-deep-scan-btn" class="btn btn-secondary" style="margin-top: 16px; padding: 6px 16px; font-size: 11px; border-radius: 6px;">Deep Scan</button>
+        <button id="waiting-deep-scan-btn" class="btn btn-secondary btn-sm" style="margin-top: 16px; width: auto;">Deep Scan</button>
       </div>
 
       <!-- State 2: Detected Videos List -->
       <div id="state-detected" class="view-state hidden">
         <div class="control-header">
-          <span class="scan-status-text">Detected <span id="detected-count">0</span> items</span>
+          <span class="scan-status-text">Detected <span id="detected-count" class="num">0</span> items</span>
           <button id="deep-scan-btn" class="btn btn-secondary btn-sm">Deep Scan</button>
         </div>
         <div id="youtube-section" class="media-section" style="width: 100%;">
@@ -85,6 +97,259 @@
           <div id="video-list" class="video-list-container">
             <!-- Dynamic Items Injected Here -->
           </div>
+        </div>
+      </div>
+
+      <!-- State 3: Settings -->
+      <div id="state-settings" class="view-state hidden">
+        <div class="settings-container">
+
+          <!-- In-Video Button -->
+          <section class="settings-card">
+            <div class="settings-card-header">
+              <span class="settings-section-title">In-Video Button</span>
+              <span id="settings-saved-pill" class="settings-saved-pill hidden">Saved</span>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Show button on videos</span>
+                <span class="setting-desc">Floating download trigger on webpage players</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="setting-overlay-enabled" checked>
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-row-top">
+                <div class="setting-info">
+                  <span class="setting-label">Button size</span>
+                  <span class="setting-desc">Resize the in-video download trigger</span>
+                </div>
+                <span id="setting-button-size-value" class="size-value-pill num">34px</span>
+              </div>
+
+              <div class="button-size-control">
+                <div class="button-size-preview-box" title="Live button preview">
+                  <div id="setting-button-size-preview" class="button-size-preview-circle">
+                    <svg id="setting-preview-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                      <polyline points="7 10 12 15 17 10"></polyline>
+                      <line x1="12" y1="15" x2="12" y2="3"></line>
+                    </svg>
+                  </div>
+                </div>
+                <div class="button-size-inputs">
+                  <input type="range" id="setting-overlay-size" class="range-slider" min="24" max="56" step="2" value="34" aria-label="In-video download button size">
+                  <div class="size-presets" role="group" aria-label="Button size presets">
+                    <button type="button" class="preset-chip" data-size-preset="28">S · 28</button>
+                    <button type="button" class="preset-chip" data-size-preset="34">M · 34</button>
+                    <button type="button" class="preset-chip" data-size-preset="44">L · 44</button>
+                    <button type="button" class="preset-chip" data-size-preset="52">XL · 52</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Show background circle</span>
+                <span class="setting-desc">Turn off to show a bare floating icon</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="setting-overlay-show-bg" checked>
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-row-top">
+                <span class="setting-label">Icon style</span>
+              </div>
+              <div class="choice-seg" id="setting-icon-style" role="radiogroup" aria-label="Icon style">
+                <button type="button" class="choice-btn" data-value="tray">Tray</button>
+                <button type="button" class="choice-btn" data-value="arrow">Arrow</button>
+                <button type="button" class="choice-btn" data-value="circle">Ring</button>
+              </div>
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-row-top">
+                <span class="setting-label">Icon color</span>
+              </div>
+              <div class="choice-seg" id="setting-icon-color" role="radiogroup" aria-label="Icon color">
+                <button type="button" class="choice-btn" data-value="auto">Auto</button>
+                <button type="button" class="choice-btn" data-value="white">White</button>
+                <button type="button" class="choice-btn" data-value="dark">Dark</button>
+              </div>
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-row-top">
+                <span class="setting-label">Icon opacity</span>
+                <span id="setting-opacity-value" class="size-value-pill num">100%</span>
+              </div>
+              <input type="range" id="setting-overlay-opacity" class="range-slider" min="30" max="100" step="5" value="100" aria-label="In-video button opacity">
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-row-top">
+                <span class="setting-label">Edge spacing</span>
+                <span id="setting-edge-offset-value" class="size-value-pill num">12px</span>
+              </div>
+              <input type="range" id="setting-overlay-edge-offset" class="range-slider" min="4" max="32" step="2" value="12" aria-label="In-video button edge spacing">
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-row-top">
+                <span class="setting-label">Corner position</span>
+              </div>
+              <div class="choice-seg" id="setting-overlay-position" role="radiogroup" aria-label="Button corner position">
+                <button type="button" class="choice-btn" data-value="top-right">Top-R</button>
+                <button type="button" class="choice-btn" data-value="top-left">Top-L</button>
+                <button type="button" class="choice-btn" data-value="bottom-right">Bot-R</button>
+                <button type="button" class="choice-btn" data-value="bottom-left">Bot-L</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Show only on hover</span>
+                <span class="setting-desc">Reveal button when pointing at the video</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="setting-overlay-hover">
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-row-top">
+                <div class="setting-info">
+                  <span class="setting-label">Hidden sites</span>
+                  <span class="setting-desc" id="setting-current-site-desc">Manage sites where the button is hidden</span>
+                </div>
+                <button type="button" id="setting-toggle-current-site-btn" class="btn btn-secondary btn-xs hidden">Hide here</button>
+              </div>
+              <div id="setting-hidden-hosts-list" class="hidden-hosts-list"></div>
+            </div>
+          </section>
+
+          <!-- Detection & Filtering -->
+          <section class="settings-card">
+            <div class="settings-card-header">
+              <span class="settings-section-title">Detection &amp; Filtering</span>
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-row-top">
+                <div class="setting-info">
+                  <span class="setting-label">Minimum video size</span>
+                  <span class="setting-desc">Ignore small clips below this threshold</span>
+                </div>
+              </div>
+              <div class="choice-seg" id="setting-min-size" role="radiogroup" aria-label="Minimum video size">
+                <button type="button" class="choice-btn" data-value="0">All</button>
+                <button type="button" class="choice-btn" data-value="524288">0.5 MB</button>
+                <button type="button" class="choice-btn" data-value="1048576">1 MB</button>
+                <button type="button" class="choice-btn" data-value="5242880">5 MB</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Filter ads &amp; short previews</span>
+                <span class="setting-desc">Skip ad URLs, muted loops, and &lt;8s clips</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="setting-filter-ads" checked>
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Show badge count</span>
+                <span class="setting-desc">Display detected stream count on toolbar icon</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="setting-show-badge" checked>
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+          </section>
+
+          <!-- Downloads & Backend -->
+          <section class="settings-card">
+            <div class="settings-card-header">
+              <span class="settings-section-title">Downloads &amp; Backend</span>
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-row-top">
+                <div class="setting-info">
+                  <span class="setting-label">Chunk concurrency</span>
+                  <span class="setting-desc">Parallel connections for direct downloads</span>
+                </div>
+              </div>
+              <div class="choice-seg" id="setting-concurrency" role="radiogroup" aria-label="Chunk concurrency">
+                <button type="button" class="choice-btn" data-value="auto">Auto</button>
+                <button type="button" class="choice-btn" data-value="1">1×</button>
+                <button type="button" class="choice-btn" data-value="3">3×</button>
+                <button type="button" class="choice-btn" data-value="5">5×</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Include quality in filename</span>
+                <span class="setting-desc">Append resolution tag (e.g. _1080p) when saving</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="setting-quality-filename" checked>
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-row-top">
+                <div class="setting-info">
+                  <span class="setting-label">Local backend URL</span>
+                  <span class="setting-desc">Used for YouTube, Spotify &amp; yt-dlp downloads</span>
+                </div>
+              </div>
+              <div class="backend-url-row">
+                <input type="url" id="setting-backend-url" class="text-input" placeholder="http://localhost:3000" spellcheck="false">
+                <button type="button" id="setting-backend-url-save" class="btn btn-secondary btn-sm">Save</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Appearance & Maintenance -->
+          <section class="settings-card">
+            <div class="settings-card-header">
+              <span class="settings-section-title">Appearance &amp; Data</span>
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-row-top">
+                <span class="setting-label">Theme</span>
+              </div>
+              <div class="choice-seg" id="setting-theme" role="radiogroup" aria-label="Theme preference">
+                <button type="button" class="choice-btn" data-value="system">System</button>
+                <button type="button" class="choice-btn" data-value="light">Light</button>
+                <button type="button" class="choice-btn" data-value="dark">Dark</button>
+              </div>
+            </div>
+
+            <div class="settings-actions-row">
+              <button type="button" id="setting-clear-tab-btn" class="btn btn-secondary btn-sm">Clear Tab Detections</button>
+              <button type="button" id="setting-reset-btn" class="btn btn-secondary btn-sm btn-danger-subtle">Reset Defaults</button>
+            </div>
+          </section>
+
         </div>
       </div>
 
@@ -101,7 +366,7 @@
     <div class="dialog-content">
       <div class="dialog-header">
         <h3>Choose Quality</h3>
-        <button id="close-dialog-btn" class="close-btn">&times;</button>
+        <button id="close-dialog-btn" class="close-btn" aria-label="Close"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>
       </div>
       <div id="quality-options" class="options-list">
         <!-- Dynamic Quality Lists Injected Here -->
@@ -112,16 +377,16 @@
   <!-- Custom Alert Dialog -->
   <div id="alert-dialog" class="center-dialog hidden">
     <div class="center-dialog-content">
-      <div class="alert-icon" style="margin-bottom: 10px; color: #ff4d4d; display: inline-block;">
+      <div class="alert-icon">
         <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
           <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
           <line x1="12" y1="9" x2="12" y2="13"></line>
           <line x1="12" y1="17" x2="12.01" y2="17"></line>
         </svg>
       </div>
-      <h3 style="margin-bottom: 6px; font-size: 13px; font-weight: 600; color: var(--text-primary);">Action Required</h3>
-      <p id="alert-message" style="font-size: 11px; color: var(--text-secondary); line-height: 1.4; margin-bottom: 14px; text-align: center;"></p>
-      <button id="alert-ok-btn" class="btn btn-primary" style="width: 100%; padding: 6px; font-size: 11px; border-radius: 6px; cursor: pointer;">OK</button>
+      <h3 class="alert-title">Action Required</h3>
+      <p id="alert-message" class="alert-message"></p>
+      <button id="alert-ok-btn" class="btn btn-primary">OK</button>
     </div>
   </div>
 

@@ -23,11 +23,23 @@ export class YoutubeDownloader {
     if (this.audioDownloader) this.audioDownloader.cancel();
   }
 
+  async getBackendBaseUrl() {
+    let baseUrl = "http://localhost:3000";
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+      try {
+        const data = await chrome.storage.local.get({ backendUrl: "http://localhost:3000" });
+        if (data && data.backendUrl) baseUrl = data.backendUrl;
+      } catch (e) {}
+    }
+    return baseUrl.replace(/\/+$/, "");
+  }
+
   async start() {
     if (this.youtubeUrl) {
-      console.log(`[YoutubeDownloader] Attempting to download via local backend yt-dlp: ${this.youtubeUrl} with quality resolution: ${this.resolution}`);
+      const backendBaseUrl = await this.getBackendBaseUrl();
+      console.log(`[YoutubeDownloader] Attempting to download via local backend yt-dlp (${backendBaseUrl}): ${this.youtubeUrl} with quality resolution: ${this.resolution}`);
       try {
-        const response = await fetch('http://localhost:3000/api/download-youtube-video', {
+        const response = await fetch(`${backendBaseUrl}/api/download-youtube-video`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json'
@@ -46,7 +58,7 @@ export class YoutubeDownloader {
             
             // Poll progress
             let finished = false;
-            let finalStreamUrl = `http://localhost:3000${data.streamUrl}`;
+            let finalStreamUrl = `${backendBaseUrl}${data.streamUrl}`;
             
             while (!finished) {
               if (this.cancelled) {
@@ -54,7 +66,7 @@ export class YoutubeDownloader {
               }
               
               // Poll progress endpoint
-              const progRes = await fetch(`http://localhost:3000/api/progress/${encodeURIComponent(data.fileName)}`);
+              const progRes = await fetch(`${backendBaseUrl}/api/progress/${encodeURIComponent(data.fileName)}`);
               if (progRes.ok) {
                 const progData = await progRes.json();
                 const progressVal = typeof progData === 'object' && progData.hasOwnProperty('percentage')
@@ -119,7 +131,12 @@ export class YoutubeDownloader {
     const updateProgress = () => {
       const totalBytes = videoBytes + audioBytes;
       const totalExpectedBytes = videoTotalBytes + audioTotalBytes;
-      const percentage = Math.round((videoProgress + audioProgress) / 2);
+      // Weight by bytes once both sizes are known (audio is usually ~10% of the
+      // total); before that, assume the same split instead of a 50/50 average,
+      // which made the bar leap ahead when the small audio file finished.
+      const percentage = (videoTotalBytes > 0 && audioTotalBytes > 0)
+        ? Math.round((totalBytes / totalExpectedBytes) * 100)
+        : Math.round(videoProgress * 0.9 + audioProgress * 0.1);
       this.onProgress({ 
         percentage, 
         downloadedBytes: totalBytes, 
