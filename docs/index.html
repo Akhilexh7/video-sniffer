@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="./styles.css">
   <script>
     (function () {
-      var saved = localStorage.getItem("unv-site-theme") || "system";
+      var saved = localStorage.getItem("unv-site-theme") || "dark";
       var dark = saved === "dark" || (saved === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
       document.documentElement.classList.toggle("dark", dark);
       document.documentElement.dataset.theme = dark ? "dark" : "light";
@@ -28,9 +28,9 @@
 
       <nav class="header-nav" aria-label="Primary navigation">
         <a href="#features">Features</a>
+        <a href="#preview">Preview</a>
+        <a href="#formats">Formats</a>
         <a href="#install">Install</a>
-        <a href="#backend">Backend</a>
-        <a href="#faq">FAQ</a>
       </nav>
 
       <div class="header-actions">
@@ -60,119 +60,254 @@
   </header>
 
   <main>
-    <!-- Hero -->
+    <!-- 1. Centered Hero -->
     <section class="hero">
-      <div class="container hero-grid">
-        <div class="hero-copy">
-          <span class="eyebrow">CHROME EXTENSION &middot; V1.0</span>
-          <h1>Save any video,<br>with sound.</h1>
-          <p class="hero-sub">
-            Detects HLS playlists, DASH tracks, and direct MP4s in any tab, then merges audio in your browser.
+      <div class="container hero-inner">
+        <div class="status-pill">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span>v1.0 &middot; Manifest V3</span>
+        </div>
+
+        <h1>
+          Save any web video,<br>
+          <span class="headline-muted">with original audio</span>
+        </h1>
+
+        <p class="hero-sub">
+          Detects HLS playlists, DASH tracks, and direct MP4s in any tab, then pairs and merges audio right in your browser.
+        </p>
+
+        <div class="hero-ctas">
+          <a href="./unv-downloader-v1.0.zip" download="unv-downloader-v1.0.zip" class="btn btn-primary">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            <span>Download Extension</span>
+          </a>
+          <a href="https://github.com/Akhilexh7/video-sniffer" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">
+            <span>View on GitHub</span>
+          </a>
+        </div>
+
+        <div class="cli-pill">
+          <span class="cli-prefix" aria-hidden="true">$</span>
+          <code class="cli-code">git clone https://github.com/Akhilexh7/video-sniffer.git</code>
+          <button type="button" class="cli-copy" data-copy="git clone https://github.com/Akhilexh7/video-sniffer.git" aria-label="Copy git clone command">Copy</button>
+        </div>
+
+        <div class="hero-stats">
+          <div class="stat-item">
+            <span class="stat-value num">MV3</span>
+            <span class="stat-label">Chrome &amp; Chromium</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-value">Client-Side</span>
+            <span class="stat-label">MP4 &amp; fMP4 Muxer</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-value num">191.5 KB</span>
+            <span class="stat-label">Zero Tracking</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Features 3x2 Grid -->
+    <section id="features" class="section surface-alt reveal">
+      <div class="container">
+        <div class="section-head centered">
+          <h2>Everything needed for <span class="headline-muted">clean video capture</span></h2>
+          <p>Runs locally inside your browser without external upload servers for standard web streams.</p>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+              </svg>
+            </div>
+            <h3>Automatic Audio Pairing</h3>
+            <p>Reads MP4 headers to match split DASH video and audio tracks on feeds and remuxes them client-side.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+                <path d="M7 15h4M13 15h4M7 10h10"></path>
+              </svg>
+            </div>
+            <h3>Multi-Quality HLS</h3>
+            <p>Parses .m3u8 master playlists and separate audio renditions, listing every resolution with bitrate estimates.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9"></circle>
+                <polyline points="8.5 12 12 15.5 15.5 12"></polyline>
+                <line x1="12" y1="8.5" x2="12" y2="15.5"></line>
+              </svg>
+            </div>
+            <h3>Customizable Overlay</h3>
+            <p>Mount a frosted trigger directly on webpage players. Adjust size, corner, opacity, icon style, or hide its circle.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 17l6-6-6-6"></path>
+                <line x1="12" y1="19" x2="20" y2="19"></line>
+              </svg>
+            </div>
+            <h3>OPFS Disk Buffering</h3>
+            <p>Downloads parallel 4 MB byte-range chunks into the Origin Private File System to keep browser memory steady.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+                <polyline points="2 17 12 22 22 17"></polyline>
+                <polyline points="2 12 12 17 22 12"></polyline>
+              </svg>
+            </div>
+            <h3>Playing Reel Sync</h3>
+            <p>Matches preloaded feed streams against visible video durations so the active clip is always listed first.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="12" rx="2"></rect>
+                <line x1="8" y1="20" x2="16" y2="20"></line>
+                <line x1="12" y1="16" x2="12" y2="20"></line>
+              </svg>
+            </div>
+            <h3>Optional yt-dlp Host</h3>
+            <p>Start a local Node.js companion over Native Messaging for YouTube, Spotify, and extractor-backed pages.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 50/50 Interactive Preview -->
+    <section id="preview" class="section reveal">
+      <div class="container split-grid">
+        <div class="split-copy">
+          <h2>Pick your quality, <span class="headline-muted">in one click</span></h2>
+          <p class="split-sub">
+            Click the floating trigger on any player or open the popup to pick a resolution with audio already attached.
           </p>
-          <div class="hero-ctas">
-            <a href="./unv-downloader-v1.0.zip" download="unv-downloader-v1.0.zip" class="btn btn-primary">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15" aria-hidden="true">
+          <ul class="check-list">
+            <li>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+              <span>Silent video-only streams are excluded automatically</span>
+            </li>
+            <li>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+              <span>All HLS and YouTube resolutions listed cleanly</span>
+            </li>
+            <li>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+              <span>Resize trigger from 24px to 56px or toggle bare icon</span>
+            </li>
+            <li>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+              <span>Per-site hide and restore controls in Settings</span>
+            </li>
+          </ul>
+        </div>
+
+        <div class="browser-frame" aria-label="Interactive preview of the UNV Downloader on-video menu">
+          <div class="browser-chrome">
+            <div class="traffic-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+            <div class="address-bar">player.example.com/watch</div>
+            <div class="chrome-badge">Interactive</div>
+          </div>
+
+          <div class="player-stage">
+            <div class="player-artwork" aria-hidden="true">
+              <div class="grid-lines"></div>
+              <div class="player-center-mark">
+                <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20">
+                  <polygon points="6 4 20 12 6 20 6 4"></polygon>
+                </svg>
+              </div>
+              <div class="player-timeline">
+                <span class="time-text num">01:14</span>
+                <div class="timeline-track"><div class="timeline-fill"></div></div>
+                <span class="time-text num">03:42</span>
+              </div>
+            </div>
+
+            <button type="button" id="demo-trigger" class="demo-trigger" aria-expanded="true" aria-label="Toggle download options preview">
+              <svg class="demo-ring" viewBox="0 0 36 36" aria-hidden="true">
+                <circle id="demo-ring-circle" cx="18" cy="18" r="15.4" fill="none" stroke="currentColor" stroke-width="3.2" stroke-dasharray="96.761" stroke-dashoffset="96.761"></circle>
+              </svg>
+              <svg class="demo-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
                 <polyline points="7 10 12 15 17 10"></polyline>
                 <line x1="12" y1="15" x2="12" y2="3"></line>
               </svg>
-              <span>Download Extension</span>
-            </a>
-            <a href="https://github.com/Akhilexh7/video-sniffer" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">
-              <span>View on GitHub</span>
-            </a>
-          </div>
-        </div>
+            </button>
 
-        <!-- Interactive Overlay Demo -->
-        <div class="hero-demo" aria-label="Interactive preview of the UNV Downloader on-video menu">
-          <div class="browser-frame">
-            <div class="browser-chrome">
-              <div class="traffic-dots" aria-hidden="true">
-                <span></span><span></span><span></span>
-              </div>
-              <div class="address-bar">player.example.com/watch</div>
-              <div class="chrome-badge">Interactive</div>
-            </div>
-
-            <div class="player-stage">
-              <div class="player-artwork" aria-hidden="true">
-                <div class="grid-lines"></div>
-                <div class="player-center-mark">
-                  <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20">
-                    <polygon points="6 4 20 12 6 20 6 4"></polygon>
+            <div id="demo-popover" class="demo-popover open" role="region" aria-label="Quality selection preview">
+              <div class="pop-head">
+                <div class="pop-head-left">
+                  <span class="pop-title">Download</span>
+                  <span class="pop-pill">example.com &middot; Video</span>
+                </div>
+                <button type="button" id="demo-close" class="pop-close" aria-label="Close preview menu">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                    <line x1="6" y1="6" x2="18" y2="18"></line>
                   </svg>
-                </div>
-                <div class="player-timeline">
-                  <span class="time-text num">01:14</span>
-                  <div class="timeline-track"><div class="timeline-fill"></div></div>
-                  <span class="time-text num">03:42</span>
-                </div>
+                </button>
               </div>
 
-              <!-- Real interactive trigger matching overlay.js -->
-              <button type="button" id="demo-trigger" class="demo-trigger" aria-expanded="true" aria-label="Toggle download options preview">
-                <svg class="demo-ring" viewBox="0 0 36 36" aria-hidden="true">
-                  <circle id="demo-ring-circle" cx="18" cy="18" r="15.4" fill="none" stroke="currentColor" stroke-width="3.2" stroke-dasharray="96.761" stroke-dashoffset="96.761"></circle>
-                </svg>
-                <svg class="demo-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                  <polyline points="7 10 12 15 17 10"></polyline>
-                  <line x1="12" y1="15" x2="12" y2="3"></line>
-                </svg>
-              </button>
+              <div class="pop-label-row">
+                <span>AVAILABLE STREAMS</span>
+                <span>With audio</span>
+              </div>
 
-              <!-- Frosted-glass popover matching overlay.js -->
-              <div id="demo-popover" class="demo-popover open" role="region" aria-label="Quality selection preview">
-                <div class="pop-head">
-                  <div class="pop-head-left">
-                    <span class="pop-title">Download</span>
-                    <span class="pop-pill">example.com &middot; Video</span>
+              <div class="pop-list" id="demo-list">
+                <button type="button" class="pop-row" data-demo-row="1080p">
+                  <div class="pop-fill"></div>
+                  <div class="pop-row-body">
+                    <div class="pop-row-line">
+                      <span class="pop-row-title">1080p</span>
+                      <span class="pop-badge">HD</span>
+                    </div>
+                    <span class="pop-row-sub">MP4 &middot; video + audio merged &middot; <span class="num">42.8 MB</span></span>
                   </div>
-                  <button type="button" id="demo-close" class="pop-close" aria-label="Close preview menu">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <line x1="18" y1="6" x2="6" y2="18"></line>
-                      <line x1="6" y1="6" x2="18" y2="18"></line>
-                    </svg>
-                  </button>
-                </div>
-
-                <div class="pop-label-row">
-                  <span>AVAILABLE STREAMS</span>
-                  <span>With audio</span>
-                </div>
-
-                <div class="pop-list" id="demo-list">
-                  <button type="button" class="pop-row" data-demo-row="1080p">
-                    <div class="pop-fill"></div>
-                    <div class="pop-row-body">
-                      <div class="pop-row-line">
-                        <span class="pop-row-title">1080p</span>
-                        <span class="pop-badge">HD</span>
-                      </div>
-                      <span class="pop-row-sub">MP4 &middot; video + audio merged &middot; <span class="num">42.8 MB</span></span>
+                </button>
+                <button type="button" class="pop-row" data-demo-row="720p">
+                  <div class="pop-fill"></div>
+                  <div class="pop-row-body">
+                    <div class="pop-row-line">
+                      <span class="pop-row-title">720p</span>
+                      <span class="pop-badge">HD</span>
                     </div>
-                  </button>
-                  <button type="button" class="pop-row" data-demo-row="720p">
-                    <div class="pop-fill"></div>
-                    <div class="pop-row-body">
-                      <div class="pop-row-line">
-                        <span class="pop-row-title">720p</span>
-                        <span class="pop-badge">HD</span>
-                      </div>
-                      <span class="pop-row-sub">HLS &middot; 3.2 Mbps &middot; <span class="num">~24.1 MB</span></span>
+                    <span class="pop-row-sub">HLS &middot; 3.2 Mbps &middot; <span class="num">~24.1 MB</span></span>
+                  </div>
+                </button>
+                <button type="button" class="pop-row" data-demo-row="480p">
+                  <div class="pop-fill"></div>
+                  <div class="pop-row-body">
+                    <div class="pop-row-line">
+                      <span class="pop-row-title">480p</span>
                     </div>
-                  </button>
-                  <button type="button" class="pop-row" data-demo-row="480p">
-                    <div class="pop-fill"></div>
-                    <div class="pop-row-body">
-                      <div class="pop-row-line">
-                        <span class="pop-row-title">480p</span>
-                      </div>
-                      <span class="pop-row-sub">HLS &middot; 1.4 Mbps &middot; <span class="num">~11.6 MB</span></span>
-                    </div>
-                  </button>
-                </div>
+                    <span class="pop-row-sub">HLS &middot; 1.4 Mbps &middot; <span class="num">~11.6 MB</span></span>
+                  </div>
+                </button>
               </div>
             </div>
           </div>
@@ -180,63 +315,57 @@
       </div>
     </section>
 
-    <!-- Capabilities Bento Grid -->
-    <section id="features" class="section reveal">
+    <!-- 4. Supported Formats & Platforms 4x2 Grid -->
+    <section id="formats" class="section surface-alt reveal">
       <div class="container">
-        <div class="section-head">
-          <h2>Built for modern web players</h2>
-          <p>Runs locally inside Chrome Manifest V3 without external servers required for standard web video.</p>
+        <div class="section-head centered">
+          <h2>Works across formats <span class="headline-muted">and web players</span></h2>
+          <p>Handles direct containers, segmented playlists, and optional extractor workflows.</p>
         </div>
 
-        <div class="bento-grid">
-          <article class="bento-card span-2">
-            <div class="bento-tag tag-blue">IN-BROWSER MUXING</div>
-            <h3>Automatic audio pairing</h3>
-            <p>
-              Reads MP4 <code>moov</code> and <code>sidx</code> headers to match separate DASH video and audio tracks on feeds like Instagram, Facebook, and Reddit, then remuxes them client-side.
-            </p>
-            <div class="bento-visual mux-diagram" aria-hidden="true">
-              <div class="mux-node"><code>video.mp4</code><span>picture</span></div>
-              <span class="mux-op">+</span>
-              <div class="mux-node"><code>audio.m4a</code><span>sound</span></div>
-              <span class="mux-op">&rarr;</span>
-              <div class="mux-node mux-out"><code>merged.mp4</code><span>ready</span></div>
-            </div>
-          </article>
-
-          <article class="bento-card">
-            <div class="bento-tag tag-green">ADAPTIVE STREAMS</div>
-            <h3>Multi-quality HLS</h3>
-            <p>
-              Parses <code>.m3u8</code> master playlists and separate audio renditions, listing every resolution with OPFS disk buffering for large files.
-            </p>
-          </article>
-
-          <article class="bento-card">
-            <div class="bento-tag tag-amber">CUSTOMIZABLE</div>
-            <h3>On-video trigger</h3>
-            <p>
-              A compact overlay mounted on webpage players. Adjust button size, corner position, opacity, icon style, or hide the background circle completely.
-            </p>
-          </article>
-
-          <article class="bento-card span-2">
-            <div class="bento-tag tag-neutral">OPTIONAL COMPANION</div>
-            <h3>Local yt-dlp backend over Native Messaging</h3>
-            <p>
-              Pair the extension with the included Node.js host when you want format extraction for YouTube, Spotify tracks, or extractor-protected pages, controlled directly from the popup.
-            </p>
-          </article>
+        <div class="formats-grid">
+          <div class="format-tile">
+            <span class="format-code num">.m3u8</span>
+            <span class="format-name">HLS Playlists</span>
+          </div>
+          <div class="format-tile">
+            <span class="format-code num">.mp4</span>
+            <span class="format-name">MP4 &amp; fMP4</span>
+          </div>
+          <div class="format-tile">
+            <span class="format-code num">.mpd</span>
+            <span class="format-name">DASH Tracks</span>
+          </div>
+          <div class="format-tile">
+            <span class="format-code num">.webm</span>
+            <span class="format-name">WebM &amp; MKV</span>
+          </div>
+          <div class="format-tile">
+            <span class="format-code">REELS</span>
+            <span class="format-name">Instagram</span>
+          </div>
+          <div class="format-tile">
+            <span class="format-code">FEED</span>
+            <span class="format-name">Facebook</span>
+          </div>
+          <div class="format-tile">
+            <span class="format-code">YT-DLP</span>
+            <span class="format-name">YouTube</span>
+          </div>
+          <div class="format-tile">
+            <span class="format-code">YT-DLP</span>
+            <span class="format-name">Spotify</span>
+          </div>
         </div>
       </div>
     </section>
 
-    <!-- Installation -->
+    <!-- 5. Install + Optional Backend + Final CTA Card -->
     <section id="install" class="section reveal">
       <div class="container">
-        <div class="section-head">
-          <h2>Install in Chrome</h2>
-          <p>Package: <code>unv-downloader-v1.0.zip</code> (<span class="num">191.5 KB</span> &middot; Manifest V3). Works on Chrome, Edge, Brave, and Arc.</p>
+        <div class="section-head centered">
+          <h2>Install in under <span class="headline-muted">a minute</span></h2>
+          <p>Load the unpacked package in Chrome, Edge, Brave, or Arc.</p>
         </div>
 
         <div class="steps-grid">
@@ -244,7 +373,7 @@
             <span class="step-num num">01</span>
             <h3>Download and extract</h3>
             <p>
-              Save <a href="./unv-downloader-v1.0.zip" download="unv-downloader-v1.0.zip" class="inline-link">unv-downloader-v1.0.zip</a> and extract the <code>unv-downloader</code> folder to a permanent location.
+              Save <a href="./unv-downloader-v1.0.zip" download="unv-downloader-v1.0.zip" class="inline-link">unv-downloader-v1.0.zip</a> and extract the <code>unv-downloader</code> folder somewhere permanent.
             </p>
           </div>
 
@@ -252,7 +381,7 @@
             <span class="step-num num">02</span>
             <h3>Enable Developer mode</h3>
             <p>
-              Open <button type="button" class="copy-pill" data-copy="chrome://extensions" title="Copy chrome://extensions">chrome://extensions</button> in your browser and toggle <strong>Developer mode</strong> on.
+              Open <button type="button" class="copy-pill" data-copy="chrome://extensions" title="Copy chrome://extensions">chrome://extensions</button> and toggle <strong>Developer mode</strong> on in the top right.
             </p>
           </div>
 
@@ -260,102 +389,96 @@
             <span class="step-num num">03</span>
             <h3>Load unpacked</h3>
             <p>
-              Click <strong>Load unpacked</strong>, pick the extracted <code>unv-downloader</code> folder, and pin the icon to your toolbar.
+              Click <strong>Load unpacked</strong>, select the extracted <code>unv-downloader</code> folder, and pin the icon.
             </p>
           </div>
         </div>
-      </div>
-    </section>
 
-    <!-- Optional Local Backend -->
-    <section id="backend" class="section reveal">
-      <div class="container backend-grid">
-        <div class="backend-copy">
-          <h2>Optional local backend</h2>
-          <p>
-            HLS, MP4, and social feed merging work out of the box inside Chrome. Install the local Node.js host only if you want <code>yt-dlp</code> support for YouTube, Spotify, or fallback extraction.
-          </p>
-          <p class="backend-note">
-            Requires Node.js on Windows. The host registers itself via Chrome Native Messaging so you can start and stop it from the extension popup.
-          </p>
-        </div>
-
-        <div class="terminal-box">
-          <div class="terminal-bar">
-            <span>backend setup</span>
-            <button type="button" class="copy-btn" data-copy="cd unv-downloader/backend && npm install">Copy</button>
+        <div id="backend" class="backend-card">
+          <div class="backend-copy">
+            <h3>Optional local yt-dlp backend</h3>
+            <p>
+              Standard MP4, HLS, and social feed downloads run inside Chrome with zero setup. Run the local Node.js host on Windows only if you want YouTube or Spotify downloads.
+            </p>
           </div>
-          <pre><code><span class="cmd-comment"># 1. Install backend dependencies</span>
-cd unv-downloader/backend
-npm install
-
-<span class="cmd-comment"># 2. Register Native Messaging host (Windows)</span>
+          <div class="terminal-box">
+            <div class="terminal-bar">
+              <span>backend setup</span>
+              <button type="button" class="copy-btn" data-copy="cd unv-downloader/backend && npm install">Copy</button>
+            </div>
+            <pre><code>cd unv-downloader/backend && npm install
 install-host.bat &lt;your-extension-id&gt;</code></pre>
-        </div>
-      </div>
-    </section>
-
-    <!-- FAQ -->
-    <section id="faq" class="section reveal">
-      <div class="container faq-wrap">
-        <div class="section-head">
-          <h2>Questions</h2>
+          </div>
         </div>
 
-        <div class="faq-list">
-          <details class="faq-item">
-            <summary>
-              <span>Why do I need Developer mode to install?</span>
-              <span class="faq-icon" aria-hidden="true"></span>
-            </summary>
-            <p>
-              UNV Downloader is distributed directly as an open-source GitHub release rather than through the Chrome Web Store. Loading it unpacked lets you inspect every script before running it.
-            </p>
-          </details>
-
-          <details class="faq-item">
-            <summary>
-              <span>Does it collect analytics or send URLs to a server?</span>
-              <span class="faq-icon" aria-hidden="true"></span>
-            </summary>
-            <p>
-              No. Stream detection, MP4 header probing, and audio/video remuxing happen inside your browser. Requests only reach <code>localhost:3000</code> if you start the optional local backend yourself.
-            </p>
-          </details>
-
-          <details class="faq-item">
-            <summary>
-              <span>How are videos with split audio handled?</span>
-              <span class="faq-icon" aria-hidden="true"></span>
-            </summary>
-            <p>
-              When a site serves picture and sound in separate MP4 streams, the extension downloads both tracks in parallel and remuxes them into a single MP4 with audio. Silent video-only tracks without sound are excluded.
-            </p>
-          </details>
-
-          <details class="faq-item">
-            <summary>
-              <span>Can I customize or hide the on-video button?</span>
-              <span class="faq-icon" aria-hidden="true"></span>
-            </summary>
-            <p>
-              Yes. Open the extension popup and switch to the Settings tab to resize the button, remove the circular background, pick an icon style, change its corner, enable hover-only visibility, or disable it on specific sites.
-            </p>
-          </details>
+        <div class="cta-card">
+          <h2>Ready to save videos <span class="headline-muted">cleanly?</span></h2>
+          <p>Download the v1.0 Manifest V3 extension package or inspect the full source repository on GitHub.</p>
+          <div class="hero-ctas centered-ctas">
+            <a href="./unv-downloader-v1.0.zip" download="unv-downloader-v1.0.zip" class="btn btn-primary">
+              <span>Download Extension</span>
+            </a>
+            <a href="https://github.com/Akhilexh7/video-sniffer" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">
+              <span>View on GitHub</span>
+            </a>
+          </div>
+          <div class="cta-checks">
+            <span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+              191.5 KB ZIP
+            </span>
+            <span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+              Manifest V3
+            </span>
+            <span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+              Open source
+            </span>
+          </div>
         </div>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
-    <div class="container footer-inner">
-      <div class="footer-left">
-        <span class="brand-name">unv-<span>downloader</span></span>
-        <span class="footer-meta">v1.0 &middot; Open source Chrome Extension</span>
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a href="#" class="brand">
+            <span class="brand-icon-wrap">
+              <img src="./assets/icon-128.png" alt="" class="brand-icon" width="20" height="20">
+            </span>
+            <span class="brand-name">unv-<span>downloader</span></span>
+          </a>
+          <p>Local Chrome extension for detecting, pairing, and saving web video streams with sound.</p>
+        </div>
+
+        <div class="footer-col">
+          <h4>Extension</h4>
+          <a href="#features">Features</a>
+          <a href="#preview">Interactive Preview</a>
+          <a href="#formats">Supported Formats</a>
+        </div>
+
+        <div class="footer-col">
+          <h4>Setup</h4>
+          <a href="./unv-downloader-v1.0.zip" download="unv-downloader-v1.0.zip">Download Extension</a>
+          <a href="#install">Load Unpacked</a>
+          <a href="#backend">Local Backend</a>
+        </div>
+
+        <div class="footer-col">
+          <h4>Repository</h4>
+          <a href="https://github.com/Akhilexh7/video-sniffer" target="_blank" rel="noopener noreferrer">Source Code</a>
+          <a href="https://github.com/Akhilexh7/video-sniffer/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+          <a href="https://github.com/Akhilexh7/video-sniffer/blob/main/README.md" target="_blank" rel="noopener noreferrer">README</a>
+        </div>
       </div>
-      <div class="footer-links">
-        <a href="./unv-downloader-v1.0.zip" download="unv-downloader-v1.0.zip">Download Extension</a>
-        <a href="https://github.com/Akhilexh7/video-sniffer" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+
+      <div class="footer-bottom">
+        <span>UNV Downloader &middot; v1.0</span>
+        <span>Runs locally in Chrome Manifest V3</span>
       </div>
     </div>
   </footer>
