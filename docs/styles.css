@@ -615,7 +615,7 @@ html.dark .theme-seg-thumb {
 .player-stage {
   position: relative;
   height: 360px;
-  background: #141417;
+  background: #0d0e11;
   overflow: hidden;
 }
 
@@ -626,61 +626,150 @@ html.dark .theme-seg-thumb {
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
 }
 
-.grid-lines {
+.player-video-img {
   position: absolute;
   inset: 0;
-  background-image:
-    linear-gradient(to right, rgba(255, 255, 255, 0.04) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
-  background-size: 36px 36px;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scale(1.06);
+  transform-origin: center center;
+  animation: videoDronePan 26s ease-in-out infinite alternate;
+  animation-play-state: paused;
+  user-select: none;
+  pointer-events: none;
+}
+
+.player-stage.playing .player-video-img {
+  animation-play-state: running;
+}
+
+@keyframes videoDronePan {
+  0% { transform: scale(1.04) translate3d(0%, 0%, 0); }
+  50% { transform: scale(1.11) translate3d(-1.5%, -1%, 0); }
+  100% { transform: scale(1.07) translate3d(1.2%, -1.5%, 0); }
+}
+
+.player-scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle at center, rgba(0, 0, 0, 0.06) 0%, rgba(0, 0, 0, 0.34) 100%),
+    linear-gradient(to top, rgba(8, 9, 12, 0.82) 0%, rgba(8, 9, 12, 0.25) 26%, transparent 52%);
+  pointer-events: none;
 }
 
 .player-center-mark {
+  position: relative;
+  z-index: 2;
   width: 52px;
   height: 52px;
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: rgba(255, 255, 255, 0.72);
+  background: rgba(15, 16, 20, 0.54);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: rgba(255, 255, 255, 0.92);
   display: flex;
   align-items: center;
   justify-content: center;
+  cursor: pointer;
+  transition: transform 0.18s ease, background-color 0.18s ease, opacity 0.2s ease;
+}
+
+.player-center-mark:hover {
+  background: rgba(15, 16, 20, 0.76);
+  transform: scale(1.06);
+}
+
+.player-stage.playing .player-center-mark {
+  opacity: 0.72;
+}
+
+.player-stage.playing .player-center-mark:hover {
+  opacity: 1;
+}
+
+.player-stage:has(.demo-popover.open) .player-center-mark {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.player-center-mark .icon-play {
   padding-left: 2px;
 }
 
-.player-timeline {
+.player-stage.playing .player-center-mark .icon-play {
+  display: none;
+}
+
+.player-stage:not(.playing) .player-center-mark .icon-pause {
+  display: none;
+}
+
+.player-controls {
   position: absolute;
   left: 14px;
   right: 14px;
   bottom: 12px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.controls-left,
+.controls-right {
   display: flex;
   align-items: center;
   gap: 10px;
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.player-res-pill {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.9);
+  letter-spacing: 0.03em;
 }
 
 .time-text {
-  font-size: 10.5px;
-  color: rgba(255, 255, 255, 0.6);
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.8);
 }
 
 .timeline-track {
-  flex: 1;
-  height: 3px;
+  width: 100%;
+  height: 3.5px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.15);
+  background: rgba(255, 255, 255, 0.22);
   overflow: hidden;
 }
 
 .timeline-fill {
-  width: 34%;
+  width: 33.3%;
   height: 100%;
-  background: rgba(255, 255, 255, 0.8);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  transition: width 0.4s linear;
 }
 
 .demo-trigger {
   position: absolute;
+  z-index: 10;
   top: 12px;
   right: 12px;
   width: 34px;
@@ -726,6 +815,7 @@ html.dark .theme-seg-thumb {
 
 .demo-popover {
   position: absolute;
+  z-index: 10;
   top: 54px;
   right: 12px;
   width: 288px;

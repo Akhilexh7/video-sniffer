@@ -26,6 +26,10 @@
   });
 
   // Interactive preview of the on-video download button & quality menu
+  const stage = document.getElementById("demo-stage");
+  const playBtn = document.getElementById("demo-play-btn");
+  const timeCurrentEl = document.getElementById("demo-time-current");
+  const timelineFillEl = document.getElementById("demo-timeline-fill");
   const trigger = document.getElementById("demo-trigger");
   const popover = document.getElementById("demo-popover");
   const closeBtn = document.getElementById("demo-close");
@@ -34,7 +38,35 @@
   const rows = document.querySelectorAll("[data-demo-row]");
   const RING_C = 2 * Math.PI * 15.4;
 
+  const TOTAL_SECONDS = 222; // 03:42
+  let currentSeconds = 74;   // 01:14
+  let isPlaying = true;
   let demoBusy = false;
+
+  function formatTime(sec) {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  function renderPlayback() {
+    if (timeCurrentEl) timeCurrentEl.textContent = formatTime(currentSeconds);
+    if (timelineFillEl) timelineFillEl.style.width = `${((currentSeconds / TOTAL_SECONDS) * 100).toFixed(1)}%`;
+  }
+
+  setInterval(() => {
+    if (!isPlaying) return;
+    currentSeconds = currentSeconds >= TOTAL_SECONDS ? 0 : currentSeconds + 1;
+    renderPlayback();
+  }, 1000);
+
+  if (playBtn && stage) {
+    playBtn.addEventListener("click", () => {
+      isPlaying = !isPlaying;
+      stage.classList.toggle("playing", isPlaying);
+      playBtn.setAttribute("aria-label", isPlaying ? "Pause preview video" : "Play preview video");
+    });
+  }
 
   function setMenuOpen(open) {
     if (!popover || !trigger) return;

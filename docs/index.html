@@ -233,18 +233,41 @@
             <div class="chrome-badge">Interactive</div>
           </div>
 
-          <div class="player-stage">
-            <div class="player-artwork" aria-hidden="true">
-              <div class="grid-lines"></div>
-              <div class="player-center-mark">
-                <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20">
+          <div class="player-stage playing" id="demo-stage">
+            <div class="player-artwork">
+              <img src="./assets/player-frame.jpg" alt="Atmospheric coastal highway video preview frame" class="player-video-img">
+              <div class="player-scrim" aria-hidden="true"></div>
+              <button type="button" id="demo-play-btn" class="player-center-mark" aria-label="Pause preview video">
+                <svg class="icon-pause" viewBox="0 0 24 24" fill="currentColor" width="18" height="18" aria-hidden="true">
+                  <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+                  <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+                </svg>
+                <svg class="icon-play" viewBox="0 0 24 24" fill="currentColor" width="20" height="20" aria-hidden="true">
                   <polygon points="6 4 20 12 6 20 6 4"></polygon>
                 </svg>
-              </div>
-              <div class="player-timeline">
-                <span class="time-text num">01:14</span>
-                <div class="timeline-track"><div class="timeline-fill"></div></div>
-                <span class="time-text num">03:42</span>
+              </button>
+              <div class="player-controls" aria-hidden="true">
+                <div class="timeline-track">
+                  <div class="timeline-fill" id="demo-timeline-fill"></div>
+                </div>
+                <div class="controls-row">
+                  <div class="controls-left">
+                    <span class="time-text num"><span id="demo-time-current">01:14</span> / 03:42</span>
+                  </div>
+                  <div class="controls-right">
+                    <span class="player-res-pill num">1080p</span>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="13" height="13">
+                      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                      <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                    </svg>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="13" height="13">
+                      <polyline points="15 3 21 3 21 9"></polyline>
+                      <polyline points="9 21 3 21 3 15"></polyline>
+                      <line x1="21" y1="3" x2="14" y2="10"></line>
+                      <line x1="3" y1="21" x2="10" y2="14"></line>
+                    </svg>
+                  </div>
+                </div>
               </div>
             </div>
 
