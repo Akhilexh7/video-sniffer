@@ -130,10 +130,22 @@ a {
   white-space: nowrap;
 }
 
+.brand-icon-wrap {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: #18181c;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
 .brand-icon {
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
+  width: 20px;
+  height: 20px;
+  display: block;
 }
 
 .brand-name {
@@ -502,7 +514,7 @@ html.dark .theme-seg-thumb {
   width: 288px;
   max-width: calc(100% - 24px);
   border-radius: var(--radius-md);
-  background: var(--glass);
+  background: rgba(255, 255, 255, 0.92);
   -webkit-backdrop-filter: blur(22px) saturate(150%);
   backdrop-filter: blur(22px) saturate(150%);
   border: 1px solid var(--glass-border);
@@ -511,6 +523,10 @@ html.dark .theme-seg-thumb {
   transform: translateY(-6px) scale(0.97);
   pointer-events: none;
   transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html.dark .demo-popover {
+  background: rgba(24, 24, 28, 0.92);
 }
 
 .demo-popover.open {
@@ -899,11 +915,8 @@ html.dark .theme-seg-thumb {
 }
 
 /* FAQ */
-.faq-wrap {
-  max-width: 760px;
-}
-
 .faq-list {
+  max-width: 760px;
   border-top: 1px solid var(--border);
 }
 
