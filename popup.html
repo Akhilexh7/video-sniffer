@@ -80,15 +80,17 @@
         </div>
         <h2 class="state-title">Scanning Webpage...</h2>
         <p class="state-desc">Play or refresh the video on the page if it is not detected automatically.</p>
-        <button id="waiting-deep-scan-btn" class="btn btn-secondary btn-sm" style="margin-top: 16px; width: auto;">Deep Scan</button>
+        <button id="waiting-deep-scan-btn" class="btn btn-secondary btn-sm deep-scan-btn" style="margin-top: 16px; width: auto;" title="Look harder: players, page data and everything the page has loaded"><svg class="scan-ico" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><line x1="20" y1="20" x2="15.8" y2="15.8"/></svg><span class="deep-scan-label">Deep Scan</span></button>
+        <p id="waiting-scan-result" class="scan-result" role="status" aria-live="polite"></p>
       </div>
 
       <!-- State 2: Detected Videos List -->
       <div id="state-detected" class="view-state hidden">
         <div class="control-header">
           <span class="scan-status-text">Detected <span id="detected-count" class="num">0</span> items</span>
-          <button id="deep-scan-btn" class="btn btn-secondary btn-sm">Deep Scan</button>
+          <button id="deep-scan-btn" class="btn btn-secondary btn-sm deep-scan-btn" title="Look harder: players, page data and everything the page has loaded"><svg class="scan-ico" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><line x1="20" y1="20" x2="15.8" y2="15.8"/></svg><span class="deep-scan-label">Deep Scan</span></button>
         </div>
+        <p id="scan-result" class="scan-result" role="status" aria-live="polite"></p>
         <div id="youtube-section" class="media-section" style="width: 100%;">
           <div id="youtube-list" class="video-list-container"></div>
         </div>
@@ -374,6 +376,51 @@
     </div>
   </div>
 
+  <!-- Short Video Preview Modal -->
+  <div id="preview-dialog" class="quality-dialog hidden" role="dialog" aria-modal="true" aria-label="Video preview">
+    <div class="dialog-content preview-dialog-content">
+      <div class="dialog-header">
+        <div class="preview-title-wrap">
+          <h3 id="preview-title">Short Preview</h3>
+          <span id="preview-badge" class="video-type-badge">Preview</span>
+        </div>
+        <button id="close-preview-btn" class="close-btn" aria-label="Close preview">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+
+      <div class="preview-stage" id="preview-stage">
+        <div id="preview-loading" class="preview-overlay-state">
+          <div class="preview-spinner"></div>
+          <span id="preview-loading-text">Loading short preview...</span>
+        </div>
+        <div id="preview-error" class="preview-overlay-state hidden">
+          <span id="preview-error-text">Preview unavailable for this stream.</span>
+        </div>
+        <video id="preview-video" class="preview-media hidden" playsinline muted preload="metadata"></video>
+        <audio id="preview-audio" preload="auto"></audio>
+        <img id="preview-storyboard-img" class="preview-media hidden" alt="Video preview frame">
+        <div id="preview-controls" class="preview-controls hidden">
+          <button type="button" id="preview-play-btn" class="preview-ctrl-btn" aria-label="Play or pause preview">
+            <svg id="preview-play-icon" width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
+          </button>
+          <div class="preview-scrubber-track" id="preview-scrubber-track">
+            <div class="preview-scrubber-fill" id="preview-bar-fill"></div>
+          </div>
+          <span id="preview-time" class="preview-time num">0:00 / 0:08</span>
+          <button type="button" id="preview-mute-btn" class="preview-ctrl-btn" aria-label="Toggle sound" title="Toggle sound">
+            <svg id="preview-mute-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="preview-footer">
+        <span id="preview-meta" class="preview-meta">Clip preview (up to 8s)</span>
+        <button type="button" id="preview-download-btn" class="btn btn-primary btn-sm">Download</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Custom Alert Dialog -->
   <div id="alert-dialog" class="center-dialog hidden">
     <div class="center-dialog-content">
@@ -390,6 +437,7 @@
     </div>
   </div>
 
+  <script src="mux.min.js"></script>
   <script src="popup.js" type="module"></script>
 </body>
 </html>

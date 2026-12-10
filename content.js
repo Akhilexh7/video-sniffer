@@ -6,7 +6,8 @@ chrome.runtime.sendMessage({ action: "clear_video_registry" }).catch(() => {});
 
 const MEDIA_URL_PATTERN = /\.(m3u8|mpd|mp4|webm|mkv|flv|avi|mov|3gp)(?:[?#][^\s"'<>]*)?$/i;
 const ABSOLUTE_MEDIA_URL_REGEX = /(?:https?:)?\/\/[^\s"'<>\\]+?\.(?:m3u8|mpd|mp4|webm|mkv|flv|avi|mov|3gp)(?:[?#][^\s"'<>\\]*)?/gi;
-const RELATIVE_MEDIA_URL_REGEX = /(?:\/|\.\.?\/)[^\s"'<>\\]+?\.(?:m3u8|mpd|mp4|webm|mkv|flv|avi|mov|3gp)(?:[?#][^\s"'<>\\]*)?/gi;
+// Only paths that really start at "/" or "./": not the tail of "media/x.mp4".
+const RELATIVE_MEDIA_URL_REGEX = /(?<![\w.\-~%/:])(?:\/|\.\.?\/)[^\s"'<>\\]+?\.(?:m3u8|mpd|mp4|webm|mkv|flv|avi|mov|3gp)(?:[?#][^\s"'<>\\]*)?/gi;
 const observedVideoElements = new WeakSet();
 let filterAdClips = true;
 
@@ -71,6 +72,10 @@ function scanPageForVideos() {
 }
 
 function primeVideoMetadata(video) {
+  // Never touch MediaSource/blob players (Instagram, Facebook, ...): calling
+  // load() on them detaches the stream and breaks playback on the page.
+  const src = video.currentSrc || video.src || "";
+  if (!src || !/^https?:/i.test(src)) return;
   if (video.preload === "none" || !video.preload) {
     video.preload = "metadata";
   }
@@ -680,32 +685,134 @@ function scanPageMarkupForMediaUrlsRaw() {
   });
 }
 
+// ------------------------------------------------------------------ Deep Scan
+// The automatic detector is deliberately conservative (it skips heavy scans when
+// a <video> exists and filters out preview/ad clips).  Deep Scan is the user
+// saying "look harder": it runs every source we have, without those shortcuts,
+// and reports how much it found.
+
+// Every <video> in the document, including ones inside open shadow roots.
+function collectAllVideos(root = document, out = new Set()) {
+  try {
+    root.querySelectorAll("video").forEach((v) => out.add(v));
+    root.querySelectorAll("*").forEach((el) => { if (el.shadowRoot) collectAllVideos(el.shadowRoot, out); });
+  } catch (e) {}
+  return out;
+}
+
+// Asks mse-tap.js (page world) which network files a blob:/MediaSource video
+// is playing.  Returns null where the recorder isn't running.
+function queryVideoStreams(video) {
+  let answer = null;
+  const onAnswer = (e) => { try { answer = JSON.parse(e.detail); } catch (err) {} };
+  try {
+    video.addEventListener("unv-streams-answer", onAnswer);
+    video.dispatchEvent(new CustomEvent("unv-streams-query", { bubbles: true, composed: true }));
+  } catch (e) {
+  } finally {
+    video.removeEventListener("unv-streams-answer", onAnswer);
+  }
+  return answer;
+}
+
+function collectJsonLdVideoUrls() {
+  const urls = [];
+  const visit = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) return node.forEach(visit);
+    const type = [].concat(node["@type"] || []).join(" ");
+    if (/VideoObject/i.test(type)) {
+      if (node.contentUrl) urls.push({ url: node.contentUrl, embed: false });
+      if (node.embedUrl) urls.push({ url: node.embedUrl, embed: true });
+    }
+    Object.values(node).forEach((v) => { if (v && typeof v === "object") visit(v); });
+  };
+  document.querySelectorAll('script[type="application/ld+json"]').forEach((sc) => {
+    try { visit(JSON.parse(sc.textContent)); } catch (e) {}
+  });
+  return urls;
+}
+
 async function runDeepScan() {
   console.log("[Detector Deep Scan] Starting manual deep scan...");
-  
-  // 1. Re-run standard DOM detection
-  scanPageForVideos();
+  const seen = new Set();
+  const counts = { elements: 0, streams: 0, candidates: 0 };
+  const report = (url, source, thumb) => {
+    const resolved = normalizeCandidateUrl(url);
+    if (!resolved || seen.has(resolved)) return;
+    seen.add(resolved);
+    counts.candidates++;
+    reportVideo(resolved, source, thumb || null);
+  };
+  const reportCandidate = (url, source, thumb) => {
+    const resolved = normalizeCandidateUrl(url);
+    if (resolved && isSupportedMediaUrl(resolved)) report(resolved, source, thumb);
+  };
 
-  // 2. Prime metadata preload for all video tags
-  document.querySelectorAll("video").forEach(primeVideoMetadata);
+  // 1. The regular detector (Instagram page data, <source>, embeds, ...).
+  try { scanPageForVideos(); } catch (e) {}
 
-  // 3. Perform deep markup, attributes, preload, and script configs scans
-  scanAttributesForMediaUrls(document);
-  scanPageMarkupForMediaUrlsRaw();
-  scanPreloadAndScripts();
+  // 2. Every video element, shadow DOM included, without the preview/ad filter.
+  for (const video of collectAllVideos()) {
+    const r = video.getBoundingClientRect();
+    if (r.width > 0 && r.width < 120 && r.height < 120) continue; // tiny avatars/icons
+    counts.elements++;
+    try { primeVideoMetadata(video); } catch (e) {}
+    const src = video.currentSrc || video.src || "";
+    if (/^https?:/i.test(src)) report(src, "deep_video", video.poster);
+    video.querySelectorAll("source").forEach((so) => { if (so.src) report(so.src, "deep_source", video.poster); });
 
-  // 4. Wait for background registrations to settle
-  await new Promise((resolve) => setTimeout(resolve, 800));
+    // 3. MediaSource players (blob: src): the exact files they are streaming.
+    const streams = queryVideoStreams(video);
+    if (streams && streams.kind === "mse") {
+      for (const t of streams.tracks || []) {
+        if (!t.current) continue;
+        const segmented = t.distinct > 3 && !/[?&]efg=/.test(t.current);
+        if (segmented) continue; // HLS/DASH pieces: the playlist is caught from the network
+        counts.streams++;
+        report(t.current, "deep_mse", video.poster);
+      }
+    }
+  }
 
-  // 5. Query and return the final registry state
-  const response = await new Promise((resolve) => {
-    chrome.runtime.sendMessage({ action: "get_detected_videos" }, (res) => {
-      resolve(res || { videos: [] });
-    });
+  // 4. Page metadata: Open Graph / Twitter cards and schema.org VideoObject.
+  ['meta[property="og:video"]', 'meta[property="og:video:url"]', 'meta[property="og:video:secure_url"]',
+   'meta[name="twitter:player:stream"]', 'meta[itemprop="contentUrl"]'].forEach((sel) => {
+    document.querySelectorAll(sel).forEach((m) => { if (m.content) reportCandidate(m.content, "deep_meta", getMetaPreviewImage && getMetaPreviewImage()); });
+  });
+  collectJsonLdVideoUrls().forEach(({ url, embed }) => {
+    if (embed && /youtube\.com\/embed\/|player\.vimeo\.com\/video\//.test(url)) report(url, "deep_jsonld_embed");
+    else reportCandidate(url, "deep_jsonld");
   });
 
-  console.log("[Detector Deep Scan] Complete.");
-  return { videos: response.videos || [] };
+  // 5. Everything the page has already downloaded (resource timing).
+  try {
+    performance.getEntriesByType("resource").forEach((entry) => {
+      if (entry.initiatorType === "video" || entry.initiatorType === "audio" || isSupportedMediaUrl(entry.name)) {
+        reportCandidate(entry.name, "deep_performance");
+      }
+    });
+  } catch (e) {}
+
+  // 6. Full attribute / markup / inline-config scans, with no shortcuts.
+  try {
+    document.querySelectorAll("*").forEach((element) => {
+      for (const attr of element.attributes || []) {
+        if (!attr.value || attr.value.length >= 4096) continue;
+        const whole = attr.value.trim();
+        if (!/\s/.test(whole) && isSupportedMediaUrl(whole)) {
+          reportCandidate(whole, `deep_attribute:${attr.name}`, element.poster || null);
+        } else if (mightContainMediaUrl(attr.value)) {
+          extractMediaUrls(attr.value).forEach((u) => reportCandidate(u, `deep_attribute:${attr.name}`, element.poster || null));
+        }
+      }
+    });
+  } catch (e) {}
+  try { scanPageMarkupForMediaUrlsRaw(); } catch (e) {}
+  try { scanPreloadAndScripts(); } catch (e) {}
+
+  console.log(`[Detector Deep Scan] Complete: ${counts.elements} players, ${counts.streams} streams, ${counts.candidates} candidate URLs.`);
+  return { ok: true, ...counts, topFrame: window === window.top };
 }
 
 // Responds to queries from popup
@@ -722,6 +829,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   } else if (message.action === "run_deep_scan") {
     runDeepScan().then((res) => sendResponse(res));
     return true; // Keep channel open for async response
+  } else if (message.action === "get_video_storyboard") {
+    (async () => {
+      const url = message.url || "";
+      const frames = [];
+      if (url && !url.includes(".m3u8") && !url.startsWith("blob:") && !url.startsWith("youtube://")) {
+        for (const t of [0.5, 2.5, 5.0]) {
+          const shot = await generateFrameThumbnail(url, t);
+          if (shot && !frames.includes(shot)) frames.push(shot);
+        }
+      }
+      if (frames.length === 0) {
+        const video = findMatchingVideo(url) || getPrimaryVideo();
+        const snap = getVideoPreview(video);
+        if (snap) frames.push(snap);
+      }
+      sendResponse({ frames });
+    })();
+    return true;
   } else if (message.action === "get_video_preview") {
     const video = findMatchingVideo(message.url) || getPrimaryVideo();
     const preview = getVideoPreview(video);
@@ -1163,8 +1288,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     const isSameOrigin = requestOrigin === pageOrigin;
     const isKnownCdn = /googlevideo\.com|cdninstagram\.com|fbcdn\.net|phncdn\.com/.test(requestOrigin);
+    // Only the extension itself can send this message (web pages can't reach a
+    // content script's runtime listener), so any web address is allowed: most
+    // sites stream from their own CDN on another domain.
+    const isWebUrl = /^https?:$/.test(new URL(url).protocol);
 
-    if (!isSameOrigin && !isKnownCdn) {
+    if (!isWebUrl) {
       console.warn("[Proxy Fetch] Rejected — origin not allowlisted:", requestOrigin);
       if (requestId) {
         chrome.runtime.sendMessage({ action: "proxy_fetch_response", requestId, success: false, error: "Origin not permitted for proxy fetch" }).catch(() => {});
@@ -1180,12 +1309,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     // Instagram CDN requests need the current signed-in session and a page
     // referer.  Content-script fetches otherwise omit cross-site cookies.
-    fetch(url, {
+    // Send cookies to the page's own origin and the CDNs that need them; other
+    // CDNs get the request the way the site's player (hls.js etc.) sends it.
+    // If that is refused, try once the other way round.
+    const attemptFetch = (withCookies) => fetch(url, {
       ...options,
-      credentials: "include",
+      credentials: withCookies ? "include" : "same-origin",
       referrer: window.location.href,
       referrerPolicy: "strict-origin-when-cross-origin"
-    })
+    });
+    const preferCookies = isSameOrigin || isKnownCdn;
+    attemptFetch(preferCookies)
+      .then((r) => (r.ok || ![401, 403, 412].includes(r.status) || isSameOrigin) ? r : attemptFetch(!preferCookies).then((r2) => (r2.ok ? r2 : r)).catch(() => r))
+      .catch(() => attemptFetch(!preferCookies))
       .then(async (response) => {
         if (!response.ok) {
           if (response.status === 403) {

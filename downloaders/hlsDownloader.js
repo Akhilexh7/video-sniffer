@@ -3,12 +3,13 @@ import { remuxFragmentedMp4 } from '../mux/mp4-muxer.js';
 import { DiskBuffer } from './diskBuffer.js';
 
 export class HlsDownloader {
-  constructor(m3u8Url, onProgress, audioM3u8Url = null, tabId = null, frameId = null) {
+  constructor(m3u8Url, onProgress, audioM3u8Url = null, tabId = null, frameId = null, maxSegments = null) {
     this.m3u8Url = m3u8Url;
     this.audioM3u8Url = audioM3u8Url;
     this.onProgress = onProgress || (() => {});
     this.tabId = tabId;
     this.frameId = frameId;
+    this.maxSegments = maxSegments;
     this.cancelled = false;
     this.abortController = new AbortController();
     this.progress = 0;
@@ -283,7 +284,10 @@ export class HlsDownloader {
     } catch (err) {
       throw new Error(`Failed to load ${label} media playlist: ${err.message}`);
     }
-    const segments = this.parseSegments(text, finalUrl);
+    const allSegments = this.parseSegments(text, finalUrl);
+    const segments = (this.maxSegments && this.maxSegments > 0 && allSegments.length > this.maxSegments)
+      ? allSegments.slice(0, this.maxSegments)
+      : allSegments;
 
     return {
       label,

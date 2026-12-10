@@ -1,6 +1,7 @@
 // popup.js
 import { parseM3U8 } from './hls-parser.js';
 import { matchCardsToPageVideos, sortByPlayback } from './reel-matcher.js';
+import { HlsDownloader } from './downloaders/hlsDownloader.js';
 
 let activeTabId = null;
 let activeTabUrl = "";
@@ -106,13 +107,7 @@ async function init() {
   refreshVideoList();
 
   // 2. Check if there's an active download running for this tab to show inline progress
-  chrome.runtime.sendMessage({ action: "get_download_progress", tabId: activeTabId }, (response) => {
-    if (response && response.downloading) {
-      showDownloadProgress(response.progress);
-    } else {
-      hideDownloadProgress();
-    }
-  });
+  fetchActiveDownload();
 
   // Setup static event listeners
   bannerCancelBtn.addEventListener("click", cancelDownload);
@@ -122,6 +117,7 @@ async function init() {
       qualityDialog.classList.add("hidden");
     }
   });
+  initPreviewPlayer();
 
   const deepScanBtn = document.getElementById("deep-scan-btn");
   const waitingDeepScanBtn = document.getElementById("waiting-deep-scan-btn");
@@ -283,54 +279,126 @@ function updateViewSections() {
   }
 }
 
-async function triggerDeepScan() {
-  const deepScanBtn = document.getElementById("deep-scan-btn");
-  const waitingDeepScanBtn = document.getElementById("waiting-deep-scan-btn");
-  
-  const setScanning = (scanning) => {
-    if (deepScanBtn) {
-      deepScanBtn.disabled = scanning;
-      deepScanBtn.innerText = scanning ? "Scanning..." : "Deep Scan";
-    }
-    if (waitingDeepScanBtn) {
-      waitingDeepScanBtn.disabled = scanning;
-      waitingDeepScanBtn.innerText = scanning ? "Scanning..." : "Deep Scan";
-    }
-  };
+// ------------------------------------------------------------------ Deep Scan
+// Goal: find what the automatic detector missed, then say plainly what changed.
+// The page scan only *reports* candidates; the background then probes each one
+// (size, tracks, sound), so we wait for the list to settle before judging.
+let deepScanRunning = false;
+let scanResultTimer = null;
+const deepScanKey = (v) => `${v.type || ""}|${v.url || ""}|${v.audioUrl || ""}`;
 
-  if (!activeTabId) return;
+function getListedVideos() {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ action: "get_detected_videos", tabId: activeTabId }, (res) => {
+      void chrome.runtime.lastError;
+      resolve(((res && res.videos) || []).filter((v) => v.hasAudio !== false || v.audioUrl));
+    });
+  });
+}
 
-  setScanning(true);
-  console.log("[Popup] Triggering Deep Scan in active tab...");
-
-  chrome.tabs.sendMessage(activeTabId, { action: "run_deep_scan" }, (response) => {
-    if (chrome.runtime.lastError) {
-      console.warn("[Popup] Content script unreachable, re-injecting...", chrome.runtime.lastError.message);
-      chrome.scripting.executeScript(
-        { target: { tabId: activeTabId }, files: ["content.js"] },
-        () => {
-          if (chrome.runtime.lastError) {
-            console.error("[Popup] Content script re-injection failed:", chrome.runtime.lastError.message);
-            setScanning(false);
-            return;
-          }
-          // Retry once after injection
-          chrome.tabs.sendMessage(activeTabId, { action: "run_deep_scan" }, (retryResponse) => {
-            setScanning(false);
-            if (chrome.runtime.lastError) {
-              console.error("[Popup] Deep scan retry failed:", chrome.runtime.lastError.message);
-              return;
-            }
-            renderVideoCards(retryResponse?.videos || []);
-          });
+function sendDeepScanToPage() {
+  return new Promise((resolve) => {
+    chrome.tabs.sendMessage(activeTabId, { action: "run_deep_scan" }, (res) => {
+      if (!chrome.runtime.lastError) return resolve(res || {});
+      // The page was open before the extension (re)loaded: inject and retry once.
+      chrome.scripting.executeScript({ target: { tabId: activeTabId }, files: ["content.js"] }, () => {
+        if (chrome.runtime.lastError) {
+          return resolve({ error: "This page can't be scanned (browser and store pages are off limits)." });
         }
-      );
+        chrome.tabs.sendMessage(activeTabId, { action: "run_deep_scan" }, (retry) => {
+          if (chrome.runtime.lastError) return resolve({ error: "Couldn't reach the page. Refresh it and scan again." });
+          resolve(retry || {});
+        });
+      });
+    });
+  });
+}
+
+function setDeepScanState(label) {
+  document.querySelectorAll(".deep-scan-btn").forEach((btn) => {
+    btn.disabled = !!label;
+    btn.classList.toggle("is-scanning", !!label);
+    btn.setAttribute("aria-busy", label ? "true" : "false");
+    const text = btn.querySelector(".deep-scan-label");
+    if (text) text.textContent = label || "Deep Scan";
+  });
+}
+
+function showScanResult(text, kind = "neutral") {
+  clearTimeout(scanResultTimer);
+  document.querySelectorAll(".scan-result").forEach((el) => {
+    el.textContent = text;
+    el.className = `scan-result is-${kind}`;
+    void el.offsetWidth;
+    el.classList.add("show");
+  });
+  scanResultTimer = setTimeout(() => {
+    document.querySelectorAll(".scan-result").forEach((el) => el.classList.remove("show"));
+  }, 6500);
+}
+
+function highlightNewCards(keys, tries = 0) {
+  const cards = [...document.querySelectorAll(".video-card")].filter((c) => c.videoData && keys.has(deepScanKey(c.videoData)));
+  if (!cards.length && tries < 8) return setTimeout(() => highlightNewCards(keys, tries + 1), 150);
+  cards.forEach((card, i) => {
+    card.classList.remove("is-new");
+    void card.offsetWidth;
+    card.style.setProperty("--new-delay", `${i * 70}ms`);
+    card.classList.add("is-new");
+    setTimeout(() => card.classList.remove("is-new"), 2600 + i * 70);
+  });
+  if (cards[0]) cards[0].scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+async function triggerDeepScan() {
+  if (deepScanRunning || !activeTabId) return;
+  deepScanRunning = true;
+  setDeepScanState("Scanning page…");
+  try {
+    const before = await getListedVideos();
+    const beforeKeys = new Set(before.map(deepScanKey));
+    const started = Date.now();
+
+    const res = await sendDeepScanToPage();
+    if (res.error) {
+      showScanResult(res.error, "error");
       return;
     }
-    setScanning(false);
-    console.log("[Popup] Deep scan completed successfully.");
-    renderVideoCards(response?.videos || []);
-  });
+
+    // Let the background finish probing what the page reported: stop once the
+    // list has stayed the same for a moment (or after 6 s at most).
+    setDeepScanState("Checking streams…");
+    let list = before;
+    let lastSig = before.map(deepScanKey).join("\n");
+    let stableSince = Date.now();
+    while (Date.now() - started < 6000) {
+      await new Promise((r) => setTimeout(r, 450));
+      list = await getListedVideos();
+      const sig = list.map(deepScanKey).join("\n");
+      if (sig !== lastSig) { lastSig = sig; stableSince = Date.now(); }
+      else if (Date.now() - stableSince >= 1200 && Date.now() - started >= 1500) break;
+    }
+
+    const fresh = list.filter((v) => !beforeKeys.has(deepScanKey(v)));
+    const added = Math.max(0, list.length - before.length);
+    refreshVideoList();
+
+    if (added > 0) {
+      showScanResult(`Found ${added} new ${added === 1 ? "video" : "videos"}`, "ok");
+    } else if (fresh.length) {
+      showScanResult(`Updated ${fresh.length} ${fresh.length === 1 ? "video" : "videos"} with a better version`, "ok");
+    } else if (list.length) {
+      showScanResult("Nothing new. Everything on this page is already listed.", "neutral");
+    } else if (res.elements) {
+      showScanResult("A player is on the page but hasn't loaded its video yet. Play it for a moment, then scan again.", "neutral");
+    } else {
+      showScanResult("No video found on this page. Start playing it, then scan again.", "neutral");
+    }
+    if (fresh.length) highlightNewCards(new Set(fresh.map(deepScanKey)));
+  } finally {
+    deepScanRunning = false;
+    setDeepScanState(null);
+  }
 }
 
 function refreshVideoList() {
@@ -498,6 +566,8 @@ function getSortableSizeBytes(video) {
 }
 
 // Renders HLS streams at the top and direct media links below
+const expandedLists = {}; // list id -> whether its "Show all" is open
+
 function renderVideoCards(videos) {
   console.log("[Popup] renderVideoCards called. Videos:", videos);
   videos = (videos || []).filter(v => v.hasAudio !== false || v.audioUrl);
@@ -576,6 +646,13 @@ function renderVideoCards(videos) {
       } else {
         badgeHtml = `<span class="video-type-badge sniff">Sniff</span> <span class="video-type-badge hls" style="margin-left: 4px;">HLS</span>`;
       }
+      const previewBtnHtml = video.type !== "spotify"
+        ? `<button type="button" class="btn btn-secondary preview-video-btn" title="Short preview">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
+            <span>Preview</span>
+          </button>`
+        : "";
+
       card.innerHTML = `
         <div class="video-info">
           ${previewMarkup}
@@ -587,16 +664,34 @@ function renderVideoCards(videos) {
             ${errorIndicator}
           </div>
         </div>
-        <button class="btn btn-primary download-action-btn">
-          Select Quality
-        </button>
+        <div class="card-actions" style="display: flex; gap: 8px; width: 100%;">
+          <button class="btn btn-primary download-action-btn" style="flex: 1;">
+            Select Quality
+          </button>
+          ${previewBtnHtml}
+        </div>
       `;
 
-      card.querySelector(".download-action-btn").addEventListener("click", () => {
+      card.querySelector(".download-action-btn").addEventListener("click", (e) => {
+        e.stopPropagation();
         handleMultiQualityCardClick(card.videoData);
       });
+      const previewBtn = card.querySelector(".preview-video-btn");
+      if (previewBtn) {
+        previewBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openVideoPreview(card.videoData);
+        });
+      }
+      const thumbEl = card.querySelector(".video-preview");
+      if (thumbEl && video.type !== "spotify") {
+        thumbEl.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openVideoPreview(card.videoData);
+        });
+      }
       card.addEventListener("click", (e) => {
-        if (!e.target.classList.contains("download-action-btn")) {
+        if (!e.target.closest("button") && !e.target.closest(".video-preview")) {
           handleMultiQualityCardClick(card.videoData);
         }
       });
@@ -646,6 +741,10 @@ function renderVideoCards(videos) {
             <button class="btn btn-primary download-combined-btn" style="flex: 1; font-size: 11px; padding: 6px 12px; border-radius: 6px; font-weight: 600;">
               ${downloadText}
             </button>
+            <button type="button" class="btn btn-secondary preview-video-btn" title="Short preview">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
+              <span>Preview</span>
+            </button>
             <button class="btn btn-secondary download-ytdlp-btn" style="width: 32px; height: 28px; display: flex; align-items: center; justify-content: center; padding: 0; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.15); background: rgba(255, 255, 255, 0.05); color: var(--text-secondary); cursor: pointer;" title="Download with yt-dlp (Backend)">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
@@ -660,6 +759,17 @@ function renderVideoCards(videos) {
           e.stopPropagation();
           startCombinedMediaDownload(card.videoData);
         });
+        card.querySelector(".preview-video-btn").addEventListener("click", (e) => {
+          e.stopPropagation();
+          openVideoPreview(card.videoData);
+        });
+        const thumbCombined = card.querySelector(".video-preview");
+        if (thumbCombined) {
+          thumbCombined.addEventListener("click", (e) => {
+            e.stopPropagation();
+            openVideoPreview(card.videoData);
+          });
+        }
         card.querySelector(".download-ytdlp-btn").addEventListener("click", (e) => {
           e.stopPropagation();
           startYoutubeDownload(null, null, card.videoData.pageTitle || card.videoData.title || "video", "Best", card.videoData.frameId || null, card.videoData.url);
@@ -681,6 +791,10 @@ function renderVideoCards(videos) {
             <button class="btn btn-primary download-action-btn" style="flex: 1; font-size: 11px; padding: 6px 12px; border-radius: 6px; font-weight: 600;">
               ${downloadText}
             </button>
+            <button type="button" class="btn btn-secondary preview-video-btn" title="Short preview">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
+              <span>Preview</span>
+            </button>
             <button class="btn btn-secondary download-ytdlp-btn" style="width: 32px; height: 28px; display: flex; align-items: center; justify-content: center; padding: 0; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.15); background: rgba(255, 255, 255, 0.05); color: var(--text-secondary); cursor: pointer;" title="Download with yt-dlp (Backend)">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
@@ -695,6 +809,17 @@ function renderVideoCards(videos) {
           e.stopPropagation();
           startDirectDownload(card.videoData);
         });
+        card.querySelector(".preview-video-btn").addEventListener("click", (e) => {
+          e.stopPropagation();
+          openVideoPreview(card.videoData);
+        });
+        const thumbDirect = card.querySelector(".video-preview");
+        if (thumbDirect) {
+          thumbDirect.addEventListener("click", (e) => {
+            e.stopPropagation();
+            openVideoPreview(card.videoData);
+          });
+        }
         card.querySelector(".download-ytdlp-btn").addEventListener("click", (e) => {
           e.stopPropagation();
           startYoutubeDownload(null, null, card.videoData.pageTitle || card.videoData.title || "video", "Best", card.videoData.frameId || null, card.videoData.url);
@@ -707,127 +832,86 @@ function renderVideoCards(videos) {
   };
 
   const populateList = (container, videosList) => {
-    // 1. Remove elements that are no longer present in videosList
-    const existingKeys = new Set(videosList.map(getVideoKey));
-    Array.from(container.children).forEach(child => {
-      if (child.classList.contains("collapsed-videos-container")) {
-        container.removeChild(child);
-        return;
-      }
-      const key = child.dataset.key;
-      if (key && !existingKeys.has(key)) {
-        container.removeChild(child);
-      }
+    // Cards are kept between refreshes (keyed by address) and only moved, so
+    // previews don't restart and an opened "Show all" stays open while the page
+    // keeps finding videos.
+    const PRIMARY = 3;
+    const known = new Map();
+    container.querySelectorAll(".video-card[data-key]").forEach((c) => known.set(c.dataset.key, c));
+    const wanted = new Set(videosList.map(getVideoKey));
+    known.forEach((c, k) => { if (!wanted.has(k)) { c.remove(); known.delete(k); } });
+    Array.from(container.children).forEach((child) => {
+      if (!child.classList.contains("video-card") && !child.classList.contains("collapsed-videos-container")) child.remove();
     });
 
-    const primaryVideos = videosList.slice(0, 3);
-    const secondaryVideos = videosList.slice(3);
-
-    // 2. Render/update primary videos
-    primaryVideos.forEach((video, index) => {
+    const cardFor = (video) => {
       const key = getVideoKey(video);
-      let card = container.querySelector(`[data-key="${key}"]`);
+      let card = known.get(key);
       if (!card) {
         card = createCard(video);
         card.dataset.key = key;
+        known.set(key, card);
       } else {
         card.videoData = video;
         updateCardMeta(card, video);
       }
+      return card;
+    };
+    const placeAll = (parent, cards, before) => {
+      cards.forEach((card, i) => {
+        const at = parent.children[i] || before || null;
+        if (at !== card) parent.insertBefore(card, at && at.parentNode === parent ? at : null);
+      });
+    };
 
-      const currentChild = container.children[index];
-      if (currentChild !== card) {
-        container.insertBefore(card, currentChild || null);
-      }
-    });
+    const primaryVideos = videosList.slice(0, PRIMARY);
+    const secondaryVideos = videosList.slice(PRIMARY);
+    let toggleContainer = container.querySelector(":scope > .collapsed-videos-container");
+    placeAll(container, primaryVideos.map(cardFor), toggleContainer);
 
-    // 3. Render/update secondary videos inside collapsed container
-    if (secondaryVideos.length > 0) {
-      let toggleContainer = container.querySelector(".collapsed-videos-container");
-      let collapsedContent = null;
-      let toggleButton = null;
+    if (!secondaryVideos.length) {
+      if (toggleContainer) toggleContainer.remove();
+      return;
+    }
 
-      if (!toggleContainer) {
-        toggleContainer = document.createElement("div");
-        toggleContainer.className = "collapsed-videos-container";
-        toggleContainer.style.marginTop = "12px";
-        toggleContainer.style.marginBottom = "8px";
-
-        toggleButton = document.createElement("button");
-        toggleButton.className = "btn btn-secondary";
-        toggleButton.style.display = "flex";
-        toggleButton.style.justifyContent = "center";
-        toggleButton.style.alignItems = "center";
-        toggleButton.style.gap = "6px";
-        toggleButton.innerHTML = `
-          <span>Show all (${secondaryVideos.length} more)</span>
+    const expandedKey = container.id || "list";
+    const isOpen = () => !!expandedLists[expandedKey];
+    if (!toggleContainer) {
+      toggleContainer = document.createElement("div");
+      toggleContainer.className = "collapsed-videos-container";
+      toggleContainer.style.marginTop = "12px";
+      toggleContainer.style.marginBottom = "8px";
+      const toggleButton = document.createElement("button");
+      toggleButton.className = "btn btn-secondary";
+      toggleButton.style.cssText = "display:flex;justify-content:center;align-items:center;gap:6px";
+      toggleButton.innerHTML = `
+          <span></span>
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="transition: transform 0.2s;">
             <polyline points="6 9 12 15 18 9"></polyline>
-          </svg>
-        `;
-
-        collapsedContent = document.createElement("div");
-        collapsedContent.className = "collapsed-content hidden";
-        collapsedContent.style.marginTop = "10px";
-        collapsedContent.style.display = "none";
-        collapsedContent.style.flexDirection = "column";
-        collapsedContent.style.gap = "10px";
-
-        toggleButton.addEventListener("click", () => {
-          const isHidden = collapsedContent.classList.contains("hidden");
-          const svg = toggleButton.querySelector("svg");
-          if (isHidden) {
-            collapsedContent.classList.remove("hidden");
-            collapsedContent.style.display = "flex";
-            toggleButton.querySelector("span").textContent = "Hide extra videos";
-            if (svg) svg.style.transform = "rotate(180deg)";
-          } else {
-            collapsedContent.classList.add("hidden");
-            collapsedContent.style.display = "none";
-            toggleButton.querySelector("span").textContent = `Show all (${secondaryVideos.length} more)`;
-            if (svg) svg.style.transform = "rotate(0deg)";
-          }
-        });
-
-        toggleContainer.appendChild(toggleButton);
-        toggleContainer.appendChild(collapsedContent);
-      } else {
-        collapsedContent = toggleContainer.querySelector(".collapsed-content");
-        toggleButton = toggleContainer.querySelector("button");
-        const isHidden = collapsedContent.classList.contains("hidden");
-        if (isHidden) {
-          toggleButton.querySelector("span").textContent = `Show all (${secondaryVideos.length} more)`;
-        }
-      }
-
-      // Update secondary videos inside collapsedContent using diffing
-      const secondaryKeys = new Set(secondaryVideos.map(getVideoKey));
-      Array.from(collapsedContent.children).forEach(child => {
-        const key = child.dataset.key;
-        if (key && !secondaryKeys.has(key)) {
-          collapsedContent.removeChild(child);
-        }
+          </svg>`;
+      const content = document.createElement("div");
+      content.className = "collapsed-content";
+      content.style.cssText = "margin-top:10px;flex-direction:column;gap:10px";
+      toggleButton.addEventListener("click", () => {
+        expandedLists[expandedKey] = !isOpen();
+        applyToggle();
       });
-
-      secondaryVideos.forEach((video, index) => {
-        const key = getVideoKey(video);
-        let card = collapsedContent.querySelector(`[data-key="${key}"]`);
-        if (!card) {
-          card = createCard(video);
-          card.dataset.key = key;
-        } else {
-          card.videoData = video;
-          updateCardMeta(card, video);
-        }
-
-        const currentChild = collapsedContent.children[index];
-        if (currentChild !== card) {
-          collapsedContent.insertBefore(card, currentChild || null);
-        }
-      });
-
-      container.appendChild(toggleContainer);
+      toggleContainer.append(toggleButton, content);
     }
+    const collapsedContent = toggleContainer.querySelector(".collapsed-content");
+    const applyToggle = () => {
+      const open = isOpen();
+      const btn = toggleContainer.querySelector("button");
+      const count = collapsedContent.querySelectorAll(":scope > .video-card").length;
+      btn.querySelector("span").textContent = open ? "Hide extra videos" : `Show all (${count} more)`;
+      const svg = btn.querySelector("svg");
+      if (svg) svg.style.transform = open ? "rotate(180deg)" : "rotate(0deg)";
+      collapsedContent.classList.toggle("hidden", !open);
+      collapsedContent.style.display = open ? "flex" : "none";
+    };
+    placeAll(collapsedContent, secondaryVideos.map(cardFor), null);
+    if (toggleContainer.parentNode !== container || toggleContainer !== container.lastElementChild) container.appendChild(toggleContainer);
+    applyToggle();
   };
 
   const isBackendVideo = (v) => {
@@ -893,7 +977,7 @@ function createPreviewMarkup(video) {
   }
 
   return `
-    <div class="video-preview">
+    <div class="video-preview" title="${video.type !== "spotify" ? "Click for short preview" : ""}">
       ${imageMarkup}
       <div class="video-preview-fallback">
         ${fallbackIcon}
@@ -1406,6 +1490,8 @@ function updateDownloadProgressUI() {
   
   const pctString = `${percentage}%`;
   bannerBarFill.style.width = pctString;
+  if (!activeDownloadInfo) fetchActiveDownload(); // started elsewhere (e.g. the on-video button)
+  markDownloadingCard(percentage);
   
   // Drive scrubber tooltip via custom properties and data attributes
   const trackEl = downloadProgressBanner.querySelector(".banner-bar-bg");
@@ -1432,6 +1518,57 @@ function updateDownloadProgressUI() {
 
 function hideDownloadProgress() {
   downloadProgressBanner.classList.add("hidden");
+  activeDownloadInfo = null;
+  document.querySelectorAll(".video-card.is-downloading").forEach((c) => {
+    c.classList.remove("is-downloading");
+    c.style.removeProperty("--dl-pct");
+  });
+}
+
+// ------------------------------------------------ one download, shown everywhere
+// Whether it was started here or from the button on the video, the popup shows
+// what is downloading (banner title) and marks the matching card.
+let activeDownloadInfo = null;
+let activeDownloadFetch = null;
+
+function fetchActiveDownload() {
+  if (!activeTabId || activeDownloadFetch) return;
+  activeDownloadFetch = true;
+  chrome.runtime.sendMessage({ action: "get_download_progress", tabId: activeTabId }, (response) => {
+    activeDownloadFetch = null;
+    void chrome.runtime.lastError;
+    if (response && response.downloading) {
+      applyActiveDownloadInfo(response);
+      showDownloadProgress(response.progress || 0);
+    } else if (!lastProgressState) {
+      hideDownloadProgress();
+    }
+  });
+}
+
+function applyActiveDownloadInfo(info) {
+  activeDownloadInfo = info || null;
+  const titleEl = downloadProgressBanner.querySelector(".banner-title");
+  if (titleEl) {
+    const name = info && info.title ? info.title : "";
+    titleEl.textContent = name ? `Downloading ${name}` : "Downloading…";
+    titleEl.title = name;
+  }
+  markDownloadingCard();
+}
+
+function markDownloadingCard(pct) {
+  const media = activeDownloadInfo && activeDownloadInfo.media;
+  if (!media) return;
+  const strip = (u) => String(u || "").split("#")[0].replace(/([?&])(bytestart|byteend|range)=[^&]*/g, "$1").replace(/[?&]+$/, "");
+  const want = new Set([media.url, media.videoUrl, media.audioUrl].filter(Boolean).map(strip));
+  document.querySelectorAll(".video-card").forEach((card) => {
+    const v = card.videoData;
+    const hit = !!v && ([v.url, v.audioUrl].some((u) => u && want.has(strip(u))) ||
+      (Array.isArray(v.qualities) && v.qualities.some((q) => [q.url, q.videoUrl].some((u) => u && want.has(strip(u))))));
+    card.classList.toggle("is-downloading", hit);
+    if (hit && typeof pct === "number") card.style.setProperty("--dl-pct", `${pct}%`);
+  });
 }
 
 // Listen to download progress and state reset notifications from background script
@@ -1448,6 +1585,7 @@ chrome.runtime.onMessage.addListener((message) => {
   } else if (message.action === "download_progress_update") {
     showDownloadProgress(message.progress);
   } else if (message.action === "offscreen_download_complete") {
+    lastProgressState = null;
     hideDownloadProgress();
     refreshVideoList();
   } else if (message.action === "download_error") {
@@ -1881,5 +2019,897 @@ async function initSettings() {
   }
 }
 
+// ------------------------------------------------------------- Short Video Preview
+const PREVIEW_MAX_SECONDS = 8;
+let previewState = {
+  token: 0,
+  videoData: null,
+  hlsDownloader: null,
+  objectUrls: [],
+  storyboardTimer: null,
+  hasAudioTrack: false,
+  isPlaying: false
+};
+
+const PLAY_SVG = `<polygon points="6 4 20 12 6 20 6 4"></polygon>`;
+const PAUSE_SVG = `<rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect>`;
+const MUTED_SVG = `<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line>`;
+const SOUND_SVG = `<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>`;
+
+function formatPreviewSeconds(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, "0")}`;
+}
+
+function registerPreviewObjectUrl(url) {
+  if (url) previewState.objectUrls.push(url);
+  return url;
+}
+
+function cleanupPreviewResources() {
+  previewState.token++;
+  if (previewState.hlsDownloader) {
+    try { previewState.hlsDownloader.cancel(); } catch (e) {}
+    previewState.hlsDownloader = null;
+  }
+  clearInterval(previewState.storyboardTimer);
+  previewState.storyboardTimer = null;
+
+  const vidEl = document.getElementById("preview-video");
+  const audEl = document.getElementById("preview-audio");
+  const imgEl = document.getElementById("preview-storyboard-img");
+
+  if (vidEl) {
+    vidEl.pause();
+    vidEl.removeAttribute("src");
+    vidEl.load();
+    vidEl.classList.add("hidden");
+  }
+  if (audEl) {
+    audEl.pause();
+    audEl.removeAttribute("src");
+    audEl.load();
+  }
+  if (imgEl) {
+    imgEl.removeAttribute("src");
+    imgEl.classList.add("hidden");
+  }
+
+  while (previewState.objectUrls.length) {
+    const u = previewState.objectUrls.pop();
+    try { URL.revokeObjectURL(u); } catch (e) {}
+  }
+}
+
+function closeVideoPreview() {
+  cleanupPreviewResources();
+  const dialog = document.getElementById("preview-dialog");
+  if (dialog) dialog.classList.add("hidden");
+}
+
+function updatePreviewPlaybackUI() {
+  const vidEl = document.getElementById("preview-video");
+  const playIcon = document.getElementById("preview-play-icon");
+  const muteBtn = document.getElementById("preview-mute-btn");
+  const muteIcon = document.getElementById("preview-mute-icon");
+  const timeEl = document.getElementById("preview-time");
+  const fillEl = document.getElementById("preview-bar-fill");
+  if (!vidEl) return;
+
+  const isPaused = vidEl.paused;
+  if (playIcon) playIcon.innerHTML = isPaused ? PLAY_SVG : PAUSE_SVG;
+
+  const cap = (isFinite(vidEl.duration) && vidEl.duration > 0)
+    ? Math.min(PREVIEW_MAX_SECONDS, vidEl.duration)
+    : PREVIEW_MAX_SECONDS;
+  const cur = Math.min(cap, vidEl.currentTime || 0);
+  if (timeEl) timeEl.textContent = `${formatPreviewSeconds(cur)} / ${formatPreviewSeconds(cap)}`;
+  if (fillEl) fillEl.style.width = `${cap > 0 ? Math.min(100, (cur / cap) * 100) : 0}%`;
+
+  if (muteBtn && muteIcon) {
+    const muted = vidEl.muted && (!previewState.hasAudioTrack || !document.getElementById("preview-audio")?.src || document.getElementById("preview-audio").muted);
+    muteIcon.innerHTML = muted ? MUTED_SVG : SOUND_SVG;
+  }
+}
+
+function initPreviewPlayer() {
+  const dialog = document.getElementById("preview-dialog");
+  const closeBtn = document.getElementById("close-preview-btn");
+  const vidEl = document.getElementById("preview-video");
+  const audEl = document.getElementById("preview-audio");
+  const playBtn = document.getElementById("preview-play-btn");
+  const muteBtn = document.getElementById("preview-mute-btn");
+  const scrubber = document.getElementById("preview-scrubber-track");
+  const downloadBtn = document.getElementById("preview-download-btn");
+
+  if (!dialog) return;
+
+  if (closeBtn) closeBtn.addEventListener("click", closeVideoPreview);
+  dialog.addEventListener("click", (e) => {
+    if (e.target === dialog) closeVideoPreview();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !dialog.classList.contains("hidden")) {
+      closeVideoPreview();
+    }
+  });
+
+  if (playBtn && vidEl) {
+    playBtn.addEventListener("click", () => {
+      if (vidEl.paused) {
+        vidEl.play().catch(() => {});
+        if (audEl && audEl.src) {
+          audEl.currentTime = vidEl.currentTime;
+          audEl.play().catch(() => {});
+        }
+      } else {
+        vidEl.pause();
+        if (audEl && audEl.src) audEl.pause();
+      }
+      updatePreviewPlaybackUI();
+    });
+  }
+
+  if (muteBtn && vidEl) {
+    muteBtn.addEventListener("click", () => {
+      if (audEl && audEl.src) {
+        audEl.muted = !audEl.muted;
+        vidEl.muted = true; // video track has no/duplicate audio when separate audio track exists
+      } else {
+        vidEl.muted = !vidEl.muted;
+      }
+      updatePreviewPlaybackUI();
+    });
+  }
+
+  if (scrubber && vidEl) {
+    scrubber.addEventListener("click", (e) => {
+      const rect = scrubber.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / (rect.width || 1)));
+      const cap = (isFinite(vidEl.duration) && vidEl.duration > 0)
+        ? Math.min(PREVIEW_MAX_SECONDS, vidEl.duration)
+        : PREVIEW_MAX_SECONDS;
+      const targetTime = ratio * cap;
+      vidEl.currentTime = targetTime;
+      if (audEl && audEl.src) audEl.currentTime = targetTime;
+      updatePreviewPlaybackUI();
+    });
+  }
+
+  if (vidEl) {
+    vidEl.addEventListener("timeupdate", () => {
+      const cap = (isFinite(vidEl.duration) && vidEl.duration > 0)
+        ? Math.min(PREVIEW_MAX_SECONDS, vidEl.duration)
+        : PREVIEW_MAX_SECONDS;
+      if (vidEl.currentTime >= cap) {
+        vidEl.currentTime = 0;
+        if (audEl && audEl.src) audEl.currentTime = 0;
+      } else if (audEl && audEl.src && !audEl.paused && Math.abs(audEl.currentTime - vidEl.currentTime) > 0.35) {
+        audEl.currentTime = vidEl.currentTime;
+      }
+      updatePreviewPlaybackUI();
+    });
+    vidEl.addEventListener("play", updatePreviewPlaybackUI);
+    vidEl.addEventListener("pause", updatePreviewPlaybackUI);
+    vidEl.addEventListener("loadedmetadata", updatePreviewPlaybackUI);
+  }
+
+  if (downloadBtn) {
+    downloadBtn.addEventListener("click", () => {
+      const v = previewState.videoData;
+      closeVideoPreview();
+      if (!v) return;
+      if (isSelectQualityCard(v)) {
+        handleMultiQualityCardClick(v);
+      } else if (v.audioUrl) {
+        startCombinedMediaDownload(v);
+      } else {
+        startDirectDownload(v);
+      }
+    });
+  }
+}
+
+async function preparePreviewDnr(url) {
+  if (!activeTabId || !url || !url.startsWith("http")) return;
+  await new Promise((resolve) => {
+    chrome.runtime.sendMessage({ action: "prepare_preview_dnr", tabId: activeTabId, url }, () => {
+      void chrome.runtime.lastError;
+      resolve();
+    });
+  });
+}
+
+async function fetchProxyRangeBlob(url, frameId = null, maxBytes = 2621440) {
+  if (!activeTabId) throw new Error("No active tab");
+  return await new Promise((resolve, reject) => {
+    const requestId = Math.random().toString(36).substring(2, 14);
+    const timer = setTimeout(() => {
+      chrome.runtime.onMessage.removeListener(onResp);
+      reject(new Error("Preview fetch timed out"));
+    }, 8000);
+
+    const onResp = async (msg) => {
+      if (msg.action === "proxy_fetch_response" && msg.requestId === requestId) {
+        clearTimeout(timer);
+        chrome.runtime.onMessage.removeListener(onResp);
+        if (!msg.success) {
+          reject(new Error(msg.error || "Proxy fetch failed"));
+          return;
+        }
+        try {
+          let bytes;
+          if (msg.responseType === "arraybuffer" && msg.data) {
+            bytes = new Uint8Array(msg.data);
+          } else {
+            const res = await fetch(`data:application/octet-stream;base64,${msg.data}`);
+            bytes = new Uint8Array(await res.arrayBuffer());
+          }
+          resolve(new Blob([bytes], { type: "video/mp4" }));
+        } catch (err) {
+          reject(err);
+        }
+      }
+    };
+    chrome.runtime.onMessage.addListener(onResp);
+    chrome.runtime.sendMessage({
+      action: "background_proxy_fetch",
+      tabId: activeTabId,
+      frameId,
+      url,
+      responseType: "arraybuffer",
+      requestId,
+      options: { headers: { Range: `bytes=0-${maxBytes - 1}` } }
+    }, (ack) => {
+      if (chrome.runtime.lastError || (ack && !ack.success)) {
+        clearTimeout(timer);
+        chrome.runtime.onMessage.removeListener(onResp);
+        reject(new Error(chrome.runtime.lastError?.message || ack?.error || "Proxy init failed"));
+      }
+    });
+  });
+}
+
+async function fetchStoryboardFrames(url) {
+  if (!activeTabId) return [];
+  return await new Promise((resolve) => {
+    chrome.tabs.sendMessage(activeTabId, { action: "get_video_storyboard", url }, (res) => {
+      if (chrome.runtime.lastError || !res || !Array.isArray(res.frames)) {
+        resolve([]);
+      } else {
+        resolve(res.frames);
+      }
+    });
+  });
+}
+
+function showPreviewStoryboard(frames, token, metaText) {
+  if (token !== previewState.token) return false;
+  const loadingEl = document.getElementById("preview-loading");
+  const errorEl = document.getElementById("preview-error");
+  const imgEl = document.getElementById("preview-storyboard-img");
+  const controlsEl = document.getElementById("preview-controls");
+  const metaEl = document.getElementById("preview-meta");
+  if (!frames || frames.length === 0 || !imgEl) return false;
+
+  loadingEl.classList.add("hidden");
+  errorEl.classList.add("hidden");
+  controlsEl.classList.add("hidden");
+  imgEl.src = frames[0];
+  imgEl.classList.remove("hidden");
+  if (metaEl) metaEl.textContent = metaText || (frames.length > 1 ? `Frame preview (${frames.length} frames)` : "Frame preview");
+
+  if (frames.length > 1) {
+    let idx = 0;
+    previewState.storyboardTimer = setInterval(() => {
+      if (token !== previewState.token) return;
+      idx = (idx + 1) % frames.length;
+      imgEl.src = frames[idx];
+    }, 1100);
+  }
+  return true;
+}
+
+function attachPlayableMedia(videoSrc, audioSrc, token, metaText) {
+  return new Promise((resolve, reject) => {
+    if (token !== previewState.token) return reject(new Error("Cancelled"));
+    const vidEl = document.getElementById("preview-video");
+    const audEl = document.getElementById("preview-audio");
+    const loadingEl = document.getElementById("preview-loading");
+    const errorEl = document.getElementById("preview-error");
+    const controlsEl = document.getElementById("preview-controls");
+    const metaEl = document.getElementById("preview-meta");
+
+    let settled = false;
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("Preview stream timed out"));
+    }, 7000);
+
+    const onReady = () => {
+      if (settled || token !== previewState.token) return;
+      settled = true;
+      clearTimeout(timeout);
+      vidEl.removeEventListener("loadeddata", onReady);
+      vidEl.removeEventListener("error", onFail);
+      loadingEl.classList.add("hidden");
+      errorEl.classList.add("hidden");
+      vidEl.classList.remove("hidden");
+      controlsEl.classList.remove("hidden");
+      if (metaEl) metaEl.textContent = metaText;
+      vidEl.currentTime = 0;
+      vidEl.muted = true;
+      if (audioSrc && audEl) {
+        audEl.src = audioSrc;
+        audEl.muted = true;
+        audEl.currentTime = 0;
+        audEl.play().catch(() => {});
+      }
+      vidEl.play().catch(() => {});
+      updatePreviewPlaybackUI();
+      resolve();
+    };
+
+    const onFail = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      vidEl.removeEventListener("loadeddata", onReady);
+      vidEl.removeEventListener("error", onFail);
+      reject(new Error("Video stream failed to decode"));
+    };
+
+    vidEl.addEventListener("loadeddata", onReady);
+    vidEl.addEventListener("error", onFail);
+    vidEl.src = videoSrc;
+    vidEl.load();
+  });
+}
+
+async function openVideoPreview(video) {
+  if (!video) return;
+  cleanupPreviewResources();
+  const token = previewState.token;
+  previewState.videoData = video;
+  previewState.hasAudioTrack = !!(video.audioUrl || video.type === "hls" || video.hasAudio !== false);
+
+  const dialog = document.getElementById("preview-dialog");
+  const titleEl = document.getElementById("preview-title");
+  const badgeEl = document.getElementById("preview-badge");
+  const loadingEl = document.getElementById("preview-loading");
+  const loadingTextEl = document.getElementById("preview-loading-text");
+  const errorEl = document.getElementById("preview-error");
+  const errorTextEl = document.getElementById("preview-error-text");
+  const controlsEl = document.getElementById("preview-controls");
+  const metaEl = document.getElementById("preview-meta");
+  const downloadBtn = document.getElementById("preview-download-btn");
+
+  const displayTitle = (video.pageTitle && video.pageTitle !== "Video Stream")
+    ? video.pageTitle
+    : (video.title || getFilenameFromUrl(video.url) || "Video Preview");
+
+  if (titleEl) titleEl.textContent = displayTitle;
+  if (badgeEl) badgeEl.textContent = String(video.type || "video").toUpperCase();
+  if (metaEl) metaEl.textContent = "Preparing short preview (up to 8s)...";
+  if (downloadBtn) downloadBtn.textContent = isSelectQualityCard(video) ? "Select Quality" : "Download";
+
+  loadingEl.classList.remove("hidden");
+  errorEl.classList.add("hidden");
+  controlsEl.classList.add("hidden");
+  if (loadingTextEl) loadingTextEl.textContent = "Loading short preview...";
+  dialog.classList.remove("hidden");
+
+  try {
+    if (video.type === "hls") {
+      if (loadingTextEl) loadingTextEl.textContent = "Fetching first HLS segments...";
+      await preparePreviewDnr(video.url);
+      const qualities = await parseM3U8(video.url, activeTabId, video.frameId);
+      if (token !== previewState.token) return;
+      const sorted = [...qualities].sort((a, b) => (parseInt(a.quality) || a.bandwidth || 0) - (parseInt(b.quality) || b.bandwidth || 0));
+      const chosen = sorted.find((q) => (parseInt(q.quality) || 0) >= 360) || sorted[0];
+      const streamUrl = chosen ? chosen.url : video.url;
+      const audioUrl = chosen ? (chosen.audioUrl || null) : null;
+      const label = chosen ? chosen.quality : "Auto";
+
+      const loader = new HlsDownloader(streamUrl, null, audioUrl, activeTabId, video.frameId, 2);
+      previewState.hlsDownloader = loader;
+      const result = await loader.start();
+      if (token !== previewState.token) return;
+      previewState.hlsDownloader = null;
+
+      const blobUrl = registerPreviewObjectUrl(URL.createObjectURL(result.blob));
+      await attachPlayableMedia(blobUrl, null, token, `HLS ${label} · short clip preview`);
+      return;
+    }
+
+    let directUrl = video.url;
+    let audioUrl = video.audioUrl || null;
+
+    if (video.type === "youtube" && Array.isArray(video.qualities)) {
+      const prog = video.qualities.find((q) => q.isProgressive && q.videoUrl) || video.qualities.find((q) => q.videoUrl);
+      if (prog) {
+        directUrl = prog.videoUrl;
+        audioUrl = prog.audioUrl || null;
+      }
+    }
+
+    if (directUrl && directUrl.startsWith("http") && video.type !== "ytdlp") {
+      await preparePreviewDnr(directUrl);
+      if (audioUrl) await preparePreviewDnr(audioUrl);
+      if (token !== previewState.token) return;
+
+      try {
+        await attachPlayableMedia(directUrl, audioUrl, token, "Short clip preview (up to 8s)");
+        return;
+      } catch (streamErr) {
+        if (token !== previewState.token) return;
+        console.warn("[Preview] Direct stream playback failed, trying proxy byte-range:", streamErr.message);
+        if (loadingTextEl) loadingTextEl.textContent = "Buffering clip via tab session...";
+        try {
+          const videoBlob = await fetchProxyRangeBlob(directUrl, video.frameId);
+          if (token !== previewState.token) return;
+          const vUrl = registerPreviewObjectUrl(URL.createObjectURL(videoBlob));
+          let aUrl = null;
+          if (audioUrl) {
+            try {
+              const audioBlob = await fetchProxyRangeBlob(audioUrl, video.frameId, 524288);
+              aUrl = registerPreviewObjectUrl(URL.createObjectURL(audioBlob));
+            } catch (e) {}
+          }
+          await attachPlayableMedia(vUrl, aUrl, token, "Short clip preview (buffered)");
+          return;
+        } catch (proxyErr) {
+          console.warn("[Preview] Proxy range playback failed, falling back to storyboard:", proxyErr.message);
+        }
+      }
+    }
+
+    if (loadingTextEl) loadingTextEl.textContent = "Capturing frame preview...";
+    const frames = await fetchStoryboardFrames(directUrl || activeTabUrl);
+    if (token !== previewState.token) return;
+
+    if (frames.length === 0 && video.thumbnail) {
+      frames.push(video.thumbnail);
+    }
+
+    if (showPreviewStoryboard(frames, token, frames.length > 1 ? `Storyboard preview (${frames.length} frames)` : "Snapshot from active tab")) {
+      return;
+    }
+
+    throw new Error("Could not load a preview for this video.");
+  } catch (err) {
+    if (token !== previewState.token) return;
+    loadingEl.classList.add("hidden");
+    controlsEl.classList.add("hidden");
+    errorEl.classList.remove("hidden");
+    if (errorTextEl) errorTextEl.textContent = err.message || "Preview unavailable for this stream.";
+    if (metaEl) metaEl.textContent = "Try downloading or playing on the page";
+  }
+}
+
+// ------------------------------------------------------------- Hover Preview
+// Hovering a card's thumbnail or title opens a floating preview that plays muted
+// and loops the first few seconds, with a sound toggle.  Sources are resolved the
+// same way as the click preview; resolved sources are cached per card so hovering
+// the same card again starts instantly.
+const HOVER_OPEN_DELAY_MS = 380;
+const HOVER_CLOSE_GRACE_MS = 200;
+const hoverPreview = {
+  el: null, vid: null, aud: null, soundBtn: null, fill: null, loading: null, error: null,
+  info: null, videoData: null, openTimer: null, closeTimer: null, token: 0, hasAudio: false
+};
+const hoverSourceCache = new WeakMap();
+
+function hoverPreviewSupported(v) {
+  return !!v && v.type !== "spotify" && v.type !== "ytdlp";
+}
+
+function ensureHoverPreviewEl() {
+  if (hoverPreview.el) return hoverPreview.el;
+  const el = document.createElement("div");
+  el.className = "hover-preview hidden";
+  el.innerHTML = `
+    <video class="hover-preview-video" muted playsinline preload="auto"></video>
+    <img class="hover-preview-still hidden" alt="" draggable="false">
+    <audio class="hover-preview-audio" preload="auto"></audio>
+    <div class="hover-preview-state hover-preview-loading"><div class="preview-spinner"></div></div>
+    <div class="hover-preview-state hover-preview-error hidden">Preview unavailable</div>
+    <button type="button" class="hover-preview-sound hidden" aria-label="Unmute preview" title="Unmute">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${MUTED_SVG}</svg>
+    </button>
+    <div class="hover-preview-bar"><div class="hover-preview-bar-fill"></div></div>
+  `;
+  document.body.appendChild(el);
+  Object.assign(hoverPreview, {
+    el,
+    vid: el.querySelector(".hover-preview-video"),
+    aud: el.querySelector(".hover-preview-audio"),
+    soundBtn: el.querySelector(".hover-preview-sound"),
+    fill: el.querySelector(".hover-preview-bar-fill"),
+    loading: el.querySelector(".hover-preview-loading"),
+    error: el.querySelector(".hover-preview-error"),
+    still: el.querySelector(".hover-preview-still")
+  });
+
+  el.addEventListener("mouseenter", () => clearTimeout(hoverPreview.closeTimer));
+  el.addEventListener("mouseleave", (e) => {
+    if (hoverPreview.info && e.relatedTarget && hoverPreview.info.contains(e.relatedTarget)) return;
+    scheduleHoverPreviewClose();
+  });
+  // Clicking the preview itself opens the full preview dialog.
+  el.addEventListener("click", (e) => {
+    if (e.target.closest(".hover-preview-sound")) return;
+    const v = hoverPreview.videoData;
+    closeHoverPreview();
+    if (v) openVideoPreview(v);
+  });
+  hoverPreview.soundBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleHoverPreviewSound();
+  });
+
+  const { vid, aud } = hoverPreview;
+  vid.addEventListener("timeupdate", () => {
+    const cap = (isFinite(vid.duration) && vid.duration > 0) ? Math.min(PREVIEW_MAX_SECONDS, vid.duration) : PREVIEW_MAX_SECONDS;
+    if (vid.currentTime >= cap - 0.05) {
+      // Loop: hold the audio, rewind both, resume audio once its seek has landed.
+      if (aud.src) aud.pause();
+      vid.currentTime = 0;
+    } else if (aud.src && !aud.paused && !aud.seeking) {
+      // Keep the separate audio stream locked to the picture: re-align on a big
+      // drift, otherwise nudge the playback rate so lip-sync converges smoothly.
+      // The correction is applied to the picture (a brief, invisible speed change)
+      // rather than the sound, which would audibly warp.
+      const drift = aud.currentTime - vid.currentTime;
+      const ad = Math.abs(drift);
+      if (ad > 0.6) { vid.playbackRate = 1; resyncHoverAudio(); }
+      else if (ad > 0.15) vid.playbackRate = drift > 0 ? 1.25 : 0.8;
+      else if (ad > 0.03) vid.playbackRate = drift > 0 ? 1.08 : 0.92;
+      else vid.playbackRate = 1;
+    }
+    hoverPreview.fill.style.width = `${Math.min(100, (vid.currentTime / cap) * 100)}%`;
+    // A stream with no separate audio track and no decoded audio has nothing to unmute.
+    if (!aud.src && vid.currentTime > 1 && vid.webkitAudioDecodedByteCount === 0 && hoverPreview.hasAudio) {
+      hoverPreview.hasAudio = false;
+      updateHoverSoundButton();
+    }
+  });
+  vid.addEventListener("ended", () => { vid.currentTime = 0; vid.play().catch(() => {}); });
+  vid.addEventListener("seeked", () => { if (aud.src && !hoverPreview.resyncing) resyncHoverAudio(); });
+  vid.addEventListener("pause", () => { if (aud.src && !hoverPreview.resyncing) aud.pause(); });
+  vid.addEventListener("play", () => {
+    if (!aud.src || hoverPreview.resyncing) return;
+    if (Math.abs(aud.currentTime - vid.currentTime) > 0.15) resyncHoverAudio();
+    else aud.play().catch(() => {});
+  });
+  return el;
+}
+
+// Separate audio (Instagram/DASH) has to be started in step with the picture:
+// hold both, seek the audio to the video's time, then start them together.
+function resyncHoverAudio() {
+  const { vid, aud } = hoverPreview;
+  if (!aud.src || hoverPreview.resyncing) return;
+  const token = hoverPreview.token;
+  const resume = !vid.paused;
+  hoverPreview.resyncing = true;
+  vid.pause();
+  aud.pause();
+  vid.playbackRate = 1;
+  let started = false;
+  const go = async () => {
+    if (started) return;
+    started = true;
+    clearTimeout(guard);
+    aud.removeEventListener("seeked", go);
+    if (token !== hoverPreview.token || !resume) { hoverPreview.resyncing = false; return; }
+    // Audio output takes a moment to start; start the picture once it really has.
+    await aud.play().catch(() => {});
+    if (token !== hoverPreview.token) return;
+    await vid.play().catch(() => {});
+    hoverPreview.resyncing = false;
+  };
+  const guard = setTimeout(go, 1500);   // never leave the preview frozen
+  aud.addEventListener("seeked", go);
+  aud.currentTime = vid.currentTime;
+}
+
+function isHoverPreviewMuted() {
+  const { vid, aud } = hoverPreview;
+  return aud.src ? aud.muted : vid.muted;
+}
+
+function updateHoverSoundButton() {
+  const btn = hoverPreview.soundBtn;
+  if (!btn) return;
+  if (!hoverPreview.hasAudio) {
+    btn.disabled = true;
+    btn.title = "This video has no sound";
+    btn.setAttribute("aria-label", btn.title);
+    btn.querySelector("svg").innerHTML = MUTED_SVG;
+    return;
+  }
+  const muted = isHoverPreviewMuted();
+  btn.disabled = false;
+  btn.title = muted ? "Unmute" : "Mute";
+  btn.setAttribute("aria-label", muted ? "Unmute preview" : "Mute preview");
+  btn.classList.toggle("is-unmuted", !muted);
+  btn.querySelector("svg").innerHTML = muted ? MUTED_SVG : SOUND_SVG;
+}
+
+function toggleHoverPreviewSound() {
+  const { vid, aud } = hoverPreview;
+  if (!hoverPreview.hasAudio) return;
+  if (aud.src) {
+    vid.muted = true;               // the separate audio stream carries the sound
+    aud.muted = !aud.muted;
+    if (!aud.muted) resyncHoverAudio();
+  } else {
+    vid.muted = !vid.muted;
+  }
+  updateHoverSoundButton();
+}
+
+function guessAspect(v, info) {
+  const m = String(v.resolution || "").match(/(\d{3,4})\s*[x×]\s*(\d{3,4})/);
+  if (m) return Number(m[1]) / Number(m[2]);
+  const img = info && info.querySelector(".video-preview-image");
+  if (img && img.naturalWidth && img.naturalHeight) return img.naturalWidth / img.naturalHeight;
+  return 16 / 9;
+}
+
+function positionHoverPreview(aspect) {
+  const { el, info } = hoverPreview;
+  if (!el || !info) return;
+  const ar = aspect > 0 ? aspect : 16 / 9;
+  const margin = 8, gap = 6;
+  const maxW = Math.min(300, window.innerWidth - margin * 2);
+  const maxH = Math.min(280, window.innerHeight - margin * 2);
+  let w = Math.min(maxW, maxH * ar);
+  let h = w / ar;
+  const r = info.getBoundingClientRect();
+  let top = r.bottom + gap;
+  if (top + h > window.innerHeight - margin) top = r.top - gap - h;
+  if (top < margin) top = Math.max(margin, window.innerHeight - margin - h);
+  const left = Math.min(Math.max(r.left, margin), window.innerWidth - margin - w);
+  Object.assign(el.style, { width: `${Math.round(w)}px`, height: `${Math.round(h)}px`, top: `${Math.round(top)}px`, left: `${Math.round(left)}px` });
+}
+
+// When the clip itself can't be streamed, show frames captured from the page
+// (or the thumbnail) instead of an error.
+async function showHoverStill(v, token) {
+  const { still, loading, error, soundBtn } = hoverPreview;
+  if (!still) return false;
+  let frames = [];
+  try {
+    frames = await Promise.race([
+      fetchStoryboardFrames(v.url || activeTabUrl),
+      new Promise((r) => setTimeout(() => r([]), 3000))
+    ]);
+  } catch (e) {}
+  if (token !== hoverPreview.token) return true;
+  frames = (frames || []).filter(Boolean);
+  if (!frames.length && v.thumbnail) frames = [v.thumbnail];
+  if (!frames.length) return false;
+  let idx = 0;
+  still.onload = () => {
+    if (token === hoverPreview.token && still.naturalWidth && still.naturalHeight) {
+      positionHoverPreview(still.naturalWidth / still.naturalHeight);
+    }
+  };
+  still.src = frames[0];
+  still.classList.remove("hidden");
+  loading.classList.add("hidden");
+  error.classList.add("hidden");
+  soundBtn.classList.add("hidden");
+  clearInterval(hoverPreview.stillTimer);
+  if (frames.length > 1) {
+    hoverPreview.stillTimer = setInterval(() => {
+      if (token !== hoverPreview.token) return clearInterval(hoverPreview.stillTimer);
+      idx = (idx + 1) % frames.length;
+      still.src = frames[idx];
+    }, 900);
+  }
+  return true;
+}
+
+function waitForMediaReady(el, src, timeoutMs = 6000) {
+  return new Promise((resolve, reject) => {
+    const done = (ok, err) => {
+      clearTimeout(timer);
+      el.removeEventListener("loadeddata", onOk);
+      el.removeEventListener("error", onErr);
+      ok ? resolve() : reject(err);
+    };
+    const onOk = () => done(true);
+    const onErr = () => done(false, new Error("Media failed to load"));
+    const timer = setTimeout(() => done(false, new Error("Media timed out")), timeoutMs);
+    el.addEventListener("loadeddata", onOk);
+    el.addEventListener("error", onErr);
+    el.src = src;
+    el.load();
+  });
+}
+
+// Loads a playable source into the hover <video>/<audio>.  Returns true when playing.
+async function loadHoverPreviewMedia(v, token) {
+  const { vid, aud } = hoverPreview;
+  const alive = () => token === hoverPreview.token;
+  const cached = hoverSourceCache.get(v);
+  if (cached) {
+    await waitForMediaReady(vid, cached.videoSrc);
+    if (cached.audioSrc) aud.src = cached.audioSrc;
+    return true;
+  }
+
+  if (v.type === "hls") {
+    await preparePreviewDnr(v.url);
+    const qualities = await parseM3U8(v.url, activeTabId, v.frameId);
+    if (!alive()) return false;
+    const sorted = [...qualities].sort((a, b) => (parseInt(a.quality) || a.bandwidth || 0) - (parseInt(b.quality) || b.bandwidth || 0));
+    const chosen = sorted.find((q) => (parseInt(q.quality) || 0) >= 360) || sorted[0];
+    const loader = new HlsDownloader(chosen ? chosen.url : v.url, null, chosen ? (chosen.audioUrl || null) : null, activeTabId, v.frameId, 2);
+    hoverPreview.loader = loader;
+    const result = await loader.start();
+    hoverPreview.loader = null;
+    if (!alive()) return false;
+    const src = URL.createObjectURL(result.blob);
+    hoverSourceCache.set(v, { videoSrc: src, audioSrc: null });
+    await waitForMediaReady(vid, src);
+    return true;
+  }
+
+  let videoUrl = v.url;
+  let audioUrl = v.audioUrl || null;
+  if (v.type === "youtube" && Array.isArray(v.qualities)) {
+    const prog = v.qualities.find((q) => q.isProgressive && q.videoUrl) || v.qualities.find((q) => q.videoUrl);
+    if (prog) { videoUrl = prog.videoUrl; audioUrl = prog.audioUrl || null; }
+  }
+  if (!videoUrl) return false;
+  if (videoUrl.startsWith("http")) {
+    await preparePreviewDnr(videoUrl);
+    if (audioUrl) await preparePreviewDnr(audioUrl);
+  }
+  if (!alive()) return false;
+  try {
+    // A CDN that is going to refuse usually does so at once; don't sit on a
+    // stalled request before trying the page-session fallback.
+    await waitForMediaReady(vid, videoUrl, videoUrl.startsWith("http") ? 3500 : 6000);
+    hoverSourceCache.set(v, { videoSrc: videoUrl, audioSrc: audioUrl });
+    if (audioUrl) aud.src = audioUrl;
+    return true;
+  } catch (err) {
+    if (!alive() || !videoUrl.startsWith("http")) throw err;
+    // Some CDNs only serve the file inside the page's session: fetch the first
+    // few MB through the tab, like the click preview does.
+    const vBlob = await fetchProxyRangeBlob(videoUrl, v.frameId);
+    if (!alive()) return false;
+    const vSrc = URL.createObjectURL(vBlob);
+    let aSrc = null;
+    if (audioUrl) {
+      try { aSrc = URL.createObjectURL(await fetchProxyRangeBlob(audioUrl, v.frameId, 524288)); } catch (e) {}
+    }
+    hoverSourceCache.set(v, { videoSrc: vSrc, audioSrc: aSrc });
+    await waitForMediaReady(vid, vSrc);
+    if (aSrc) aud.src = aSrc;
+    return true;
+  }
+}
+
+async function openHoverPreview(info, v) {
+  ensureHoverPreviewEl();
+  resetHoverPreviewMedia();
+  const token = ++hoverPreview.token;
+  const { el, vid, aud, loading, error, soundBtn } = hoverPreview;
+  hoverPreview.info = info;
+  hoverPreview.videoData = v;
+  hoverPreview.hasAudio = !!(v.audioUrl || v.type === "hls" || v.type === "youtube" || v.hasAudio !== false);
+  vid.muted = true;
+  aud.muted = true;
+  loading.classList.remove("hidden");
+  error.classList.add("hidden");
+  soundBtn.classList.add("hidden");
+  hoverPreview.fill.style.width = "0%";
+  positionHoverPreview(guessAspect(v, info));
+  el.classList.remove("hidden");
+  requestAnimationFrame(() => el.classList.add("is-open"));
+
+  try {
+    const ok = await loadHoverPreviewMedia(v, token);
+    if (!ok || token !== hoverPreview.token) return;
+    if (vid.videoWidth && vid.videoHeight) positionHoverPreview(vid.videoWidth / vid.videoHeight);
+    if (!aud.src && hoverPreview.hasAudio && v.audioUrl) hoverPreview.hasAudio = false;  // separate audio could not be loaded
+    loading.classList.add("hidden");
+    soundBtn.classList.remove("hidden");
+    updateHoverSoundButton();
+    vid.currentTime = 0;
+    await vid.play().catch(() => {});
+  } catch (err) {
+    if (token !== hoverPreview.token) return;
+    console.warn("[HoverPreview]", err && err.message);
+    resetHoverPreviewMedia();
+    if (await showHoverStill(v, token)) return;
+    if (token !== hoverPreview.token) return;
+    loading.classList.add("hidden");
+    error.classList.remove("hidden");
+  }
+}
+
+function resetHoverPreviewMedia() {
+  const { vid, aud } = hoverPreview;
+  hoverPreview.resyncing = false;
+  clearInterval(hoverPreview.stillTimer);
+  if (hoverPreview.still) {
+    hoverPreview.still.onload = null;
+    hoverPreview.still.classList.add("hidden");
+    hoverPreview.still.removeAttribute("src");
+  }
+  if (vid) vid.playbackRate = 1;
+  if (hoverPreview.loader) {
+    try { hoverPreview.loader.cancel(); } catch (e) {}
+    hoverPreview.loader = null;
+  }
+  for (const m of [vid, aud]) {
+    if (!m) continue;
+    m.pause();
+    m.removeAttribute("src");
+    m.load();
+  }
+}
+
+function closeHoverPreview() {
+  clearTimeout(hoverPreview.openTimer);
+  clearTimeout(hoverPreview.closeTimer);
+  hoverPreview.token++;
+  if (!hoverPreview.el) return;
+  resetHoverPreviewMedia();
+  hoverPreview.el.classList.remove("is-open");
+  hoverPreview.el.classList.add("hidden");
+  hoverPreview.info = null;
+  hoverPreview.videoData = null;
+}
+
+function scheduleHoverPreviewClose() {
+  clearTimeout(hoverPreview.openTimer);
+  clearTimeout(hoverPreview.closeTimer);
+  hoverPreview.closeTimer = setTimeout(closeHoverPreview, HOVER_CLOSE_GRACE_MS);
+}
+
+function initHoverPreview() {
+  document.addEventListener("mouseover", (e) => {
+    const info = e.target.closest && e.target.closest(".video-card .video-info");
+    if (!info) return;
+    const card = info.closest(".video-card");
+    const v = card && card.videoData;
+    if (!hoverPreviewSupported(v)) return;
+    clearTimeout(hoverPreview.closeTimer);
+    if (hoverPreview.info === info) return;            // already open or opening for this card
+    clearTimeout(hoverPreview.openTimer);
+    if (hoverPreview.info) closeHoverPreview();
+    hoverPreview.pendingInfo = info;
+    hoverPreview.openTimer = setTimeout(() => {
+      if (hoverPreview.pendingInfo === info && info.isConnected) openHoverPreview(info, v);
+    }, HOVER_OPEN_DELAY_MS);
+  });
+  document.addEventListener("mouseout", (e) => {
+    const info = e.target.closest && e.target.closest(".video-card .video-info");
+    if (!info) return;
+    const to = e.relatedTarget;
+    if (to && (info.contains(to) || (hoverPreview.el && hoverPreview.el.contains(to)))) return;
+    if (hoverPreview.pendingInfo === info) hoverPreview.pendingInfo = null;
+    scheduleHoverPreviewClose();
+  });
+  // Clicking a card (or opening the full preview) and scrolling the list close it.
+  document.addEventListener("mousedown", (e) => {
+    if (hoverPreview.el && !hoverPreview.el.contains(e.target)) closeHoverPreview();
+  }, true);
+  document.addEventListener("scroll", () => { if (hoverPreview.info) closeHoverPreview(); }, true);
+  window.addEventListener("blur", closeHoverPreview);
+}
+
 // Run
+document.addEventListener("DOMContentLoaded", initHoverPreview);
 document.addEventListener("DOMContentLoaded", init);

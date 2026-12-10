@@ -1,4 +1,4 @@
-import { parseM3U8 } from './hls-parser.js';
+import { parseM3U8, setDirectFetchPreparer } from './hls-parser.js';
 import { probeMp4Tracks, decodeEfgHints, stripRangeParams, findBestAudio, scoreAudioMatch } from './media-probe.js';
 import { matchCardsToPageVideos } from './reel-matcher.js';
 
@@ -244,8 +244,56 @@ chrome.runtime.onSuspend.addListener(() => {
   persistRegistry();
 });
 
-// Active HLS downloads: tabId -> { url, qualityTitle, progress }
-const activeDownloads = {};
+// Active downloads: tabId -> { url | videoUrl/audioUrl, title, qualityTitle, progress, source, updatedAt }
+// Kept in session storage too, so the popup and the on-video button still see a
+// running download after Chrome restarts this service worker.
+const lastDownloadMeta = {};   // tabId -> the latest download's description (kept after it ends)
+let persistDownloadsTimer = null;
+function persistDownloads() {
+  clearTimeout(persistDownloadsTimer);
+  persistDownloadsTimer = setTimeout(() => {
+    chrome.storage.session.set({ activeDownloads: JSON.parse(JSON.stringify(activeDownloadsStore)) }).catch(() => {});
+  }, 250);
+}
+const activeDownloadsStore = {};
+const activeDownloads = new Proxy(activeDownloadsStore, {
+  set(target, key, value) {
+    if (value && typeof value === "object") {
+      value.updatedAt = Date.now();
+      if (!value.startedAt) value.startedAt = Date.now();
+      lastDownloadMeta[key] = value;
+    }
+    target[key] = value;
+    persistDownloads();
+    return true;
+  },
+  deleteProperty(target, key) {
+    delete target[key];
+    persistDownloads();
+    return true;
+  }
+});
+chrome.storage.session.get("activeDownloads").then((stored) => {
+  const saved = stored && stored.activeDownloads;
+  if (!saved) return;
+  for (const [k, v] of Object.entries(saved)) {
+    // A download that has not reported for 2 minutes died with the worker.
+    if (v && Date.now() - (v.updatedAt || 0) < 120000 && !activeDownloadsStore[k]) activeDownloadsStore[k] = v;
+  }
+}).catch(() => {});
+
+// What the popup and the button need to show a download: a title and the media
+// addresses (so the right card / the right video can show the progress).
+function describeActiveDownload(tabId) {
+  const d = activeDownloads[tabId] || lastDownloadMeta[tabId];
+  if (!d) return null;
+  return {
+    title: d.title || "",
+    qualityTitle: d.qualityTitle || "",
+    source: d.source || "popup",
+    media: { url: d.url || null, videoUrl: d.videoUrl || null, audioUrl: d.audioUrl || null }
+  };
+}
 
 let creatingOffscreen; // Global promise for offscreen lifecycle
 const tabRecentAudios = {}; // tabId -> Array of { url, contentType, timestamp, assetId, durationSec, sizeBytes }
@@ -384,6 +432,14 @@ function rememberAudioTrack(tabId, entry) {
 console.log("[Detector] Service Worker initialized.");
 
 // Register declarativeNetRequest rules to inject Origin/Referer headers for the extension's fetches
+// When a playlist has to be fetched directly (not through the page), send it
+// with the page's Referer/Origin like the site's own player does.
+setDirectFetchPreparer(async (url, tabId) => {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const pageUrl = getFrameUrlForVideo(tabId, url) || (tab && tab.url);
+  if (pageUrl) await registerDnrRulesForDownload(tabId, pageUrl, url);
+});
+
 async function registerDnrRulesForDownload(tabId, pageUrl, mediaUrl = pageUrl) {
   if (!chrome.declarativeNetRequest) {
     console.warn("[DNR] declarativeNetRequest API not available.");
@@ -454,7 +510,9 @@ async function registerDnrRulesForDownload(tabId, pageUrl, mediaUrl = pageUrl) {
         condition: {
           initiatorDomains: [chrome.runtime.id],
           urlFilter: `||${mediaHost}^`,
-          resourceTypes: ['xmlhttprequest']
+          // "media" covers the popup's <video>/<audio> previews, which would
+          // otherwise reach the CDN without the page's Referer and be refused.
+          resourceTypes: ['xmlhttprequest', 'media']
         }
       }
     ];
@@ -1668,8 +1726,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   } else if (message.action === "get_download_progress") {
     // Popup requesting active download state
     const info = activeDownloads[message.tabId];
-    if (info) {
-      sendResponse({ downloading: true, progress: info.progress });
+    if (info && Date.now() - (info.updatedAt || 0) > 120000) delete activeDownloads[message.tabId];
+    if (activeDownloads[message.tabId]) {
+      sendResponse({ downloading: true, progress: info.progress, ...describeActiveDownload(message.tabId) });
     } else {
       sendResponse({ downloading: false });
     }
@@ -1733,6 +1792,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // Save progress updates in background state
     if (activeDownloads[message.tabId]) {
       activeDownloads[message.tabId].progress = message.progress;
+      activeDownloads[message.tabId].updatedAt = Date.now();
+      persistDownloads();
+    } else if (message.tabId != null && !(message.progress && message.progress.status === "completed")) {
+      activeDownloads[message.tabId] = { ...(lastDownloadMeta[message.tabId] || {}), progress: message.progress };
     }
     notifyOverlay(message.tabId, { action: "overlay_download_progress", progress: message.progress });
   } else if (message.action === "offscreen_download_complete") {
@@ -1745,6 +1808,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     delete activeDownloads[message.tabId];
     closeOffscreenDocument();
     notifyOverlay(message.tabId, { action: "overlay_download_error", error: message.error });
+  } else if (message.action === "prepare_preview_dnr") {
+    const targetTabId = message.tabId || tabId;
+    if (!targetTabId || !message.url) {
+      sendResponse({ success: false });
+      return false;
+    }
+    chrome.tabs.get(targetTabId, async (tab) => {
+      try {
+        const frameUrl = getFrameUrlForVideo(targetTabId, message.url) || (tab && tab.url) || message.url;
+        await registerDnrRulesForDownload(targetTabId, frameUrl, message.url);
+        sendResponse({ success: true });
+      } catch (err) {
+        sendResponse({ success: false, error: err.message });
+      }
+    });
+    return true;
   } else if (message.action === "unregister_dnr_rules") {
     unregisterDnrRulesForDownload(message.tabId).then(() => {
       sendResponse({ success: true });
@@ -1799,7 +1878,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     lastTabUrls.set(tabId, newUrl);
     
     if (!oldUrl && tabVideoRegistry.has(tabId) && tabVideoRegistry.get(tabId).length > 0) {
-      oldUrl = tabVideoRegistry.get(tabId)[0].pageUrl || tabVideoRegistry.get(tabId)[0].url;
+      const first = tabVideoRegistry.get(tabId)[0];
+      oldUrl = first.pageUrl || first.frameUrl || null; // never a CDN address
     }
 
     if (oldUrl) {
@@ -1807,16 +1887,24 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         const oldObj = new URL(oldUrl);
         const newObj = new URL(newUrl);
         
-        // If same origin and pathname, it's a minor change (query parameters, hash, etc.) -> DO NOT clear registry!
-        if (oldObj.origin === newObj.origin && oldObj.pathname === newObj.pathname) {
-          console.log(`[Detector] Tab ${tabId} minor URL update (${newUrl}). Keeping registry.`);
+        // Same site: keep the list.  Single-page apps (Instagram reels, X,
+        // Facebook...) change the path on every scroll without leaving the page;
+        // a real reload/navigation starts a new document, whose content script
+        // clears the list itself.
+        if (oldObj.origin === newObj.origin) {
+          console.log(`[Detector] Tab ${tabId} same-site URL update (${newUrl}). Keeping registry.`);
           persistDebounced();
           return;
         }
       } catch (e) {}
+    } else {
+      // Previous address unknown: keep the list (a real navigation still clears
+      // it from the new page's content script).
+      persistDebounced();
+      return;
     }
 
-    // Otherwise, it's a substantial URL change: clear registry
+    // Otherwise the tab moved to another site: clear registry
     console.log(`[Detector] Tab ${tabId} navigated to new path: ${newUrl}. Clearing registry.`);
     tabVideoRegistry.set(tabId, []);
     delete tabYoutubeMediaState[tabId];
@@ -1960,7 +2048,7 @@ async function handleHlsDownload(tabId, m3u8Url, qualityTitle, frameId) {
   console.log(`[Downloader] Delegating HLS Download for tab ${tabId} to Offscreen Document.`);
   
   // Store initial download state
-  activeDownloads[tabId] = { url: m3u8Url, qualityTitle, progress: 0 };
+  activeDownloads[tabId] = { url: m3u8Url, qualityTitle, title: qualityTitle ? `HLS ${qualityTitle}` : "HLS stream", progress: 0 };
   
   try {
     await setupOffscreenDocument('offscreen.html');
@@ -1998,7 +2086,7 @@ async function handleHlsDownload(tabId, m3u8Url, qualityTitle, frameId) {
 async function handleCombinedMediaDownload(tabId, videoUrl, audioUrl, pageTitle, frameId) {
   console.log(`[Downloader] Delegating Combined Download for tab ${tabId} to Offscreen Document.`);
   
-  activeDownloads[tabId] = { url: videoUrl, progress: 0 };
+  activeDownloads[tabId] = { url: videoUrl, videoUrl, audioUrl, title: pageTitle || "", progress: 0 };
   
   try {
     await setupOffscreenDocument('offscreen.html');
@@ -2036,7 +2124,7 @@ async function handleCombinedMediaDownload(tabId, videoUrl, audioUrl, pageTitle,
 async function handleDirectDownload(tabId, url, pageTitle, expectedSize, frameId) {
   console.log(`[Downloader] Delegating Direct Download for tab ${tabId} to Offscreen Document.`);
   
-  activeDownloads[tabId] = { url: url, progress: 0 };
+  activeDownloads[tabId] = { url: url, title: pageTitle || "", progress: 0 };
   
   try {
     await setupOffscreenDocument('offscreen.html');
@@ -2074,7 +2162,7 @@ async function handleDirectDownload(tabId, url, pageTitle, expectedSize, frameId
 async function handleYoutubeDownload(tabId, videoUrl, audioUrl, pageTitle, resolution, frameId, youtubeUrl = null) {
   console.log(`[Downloader] Delegating YouTube Download for tab ${tabId} to Offscreen Document. Custom URL: ${youtubeUrl}`);
   
-  activeDownloads[tabId] = { videoUrl, audioUrl, progress: 0 };
+  activeDownloads[tabId] = { videoUrl, audioUrl, url: youtubeUrl || videoUrl, title: pageTitle || "", progress: 0 };
   
   try {
     await setupOffscreenDocument('offscreen.html');
@@ -2114,7 +2202,7 @@ async function handleYoutubeDownload(tabId, videoUrl, audioUrl, pageTitle, resol
 async function handleSpotifyDownload(tabId, spotifyUrl, pageTitle, quality) {
   console.log(`[Downloader] Delegating Spotify Download for tab ${tabId} to Offscreen Document. URL: ${spotifyUrl}`);
   
-  activeDownloads[tabId] = { videoUrl: spotifyUrl, progress: 0 };
+  activeDownloads[tabId] = { videoUrl: spotifyUrl, title: pageTitle || "", progress: 0 };
   
   try {
     await setupOffscreenDocument('offscreen.html');
@@ -2157,8 +2245,15 @@ const overlayOptionStore = {};   // tabId -> Map(optionId -> download payload)
 const overlayDownloadFrame = {}; // tabId -> frameId of the button that started the download
 
 function notifyOverlay(tabId, payload) {
-  if (typeof tabId !== "number" || !(tabId in overlayDownloadFrame)) return;
-  chrome.tabs.sendMessage(tabId, payload, { frameId: overlayDownloadFrame[tabId] }).catch(() => {});
+  if (typeof tabId !== "number") return;
+  if (tabId in overlayDownloadFrame) {
+    // Started from a button: only that frame's button owns it.
+    chrome.tabs.sendMessage(tabId, payload, { frameId: overlayDownloadFrame[tabId] }).catch(() => {});
+  } else {
+    // Started from the popup: every frame's button checks whether it sits on
+    // the video being downloaded and, if so, shows the progress.
+    chrome.tabs.sendMessage(tabId, { ...payload, external: true, ...describeActiveDownload(tabId) }).catch(() => {});
+  }
   if (payload.action === "overlay_download_complete" || payload.action === "overlay_download_error") {
     delete overlayDownloadFrame[tabId];
   }
@@ -2177,16 +2272,24 @@ function overlayResolutionLabel(video) {
   return m ? `${Math.min(+m[1], +m[2])}p` : res;
 }
 
-async function isBackendRunning() {
+// The on-video menu asks this on every open; cache the answer briefly so the
+// menu is not held up by a localhost round-trip (or its timeout) each time.
+let backendStatusCache = { up: false, at: 0 };
+async function isBackendRunning({ fresh = false } = {}) {
+  const age = Date.now() - backendStatusCache.at;
+  if (!fresh && age < (backendStatusCache.up ? 15000 : 5000)) return backendStatusCache.up;
+  let up = false;
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1500);
+    const timer = setTimeout(() => controller.abort(), 700);
     const res = await fetch(`${getBackendBaseUrl()}/api/ping`, { signal: controller.signal });
     clearTimeout(timer);
-    return res.ok;
+    up = res.ok;
   } catch (e) {
-    return false;
+    up = false;
   }
+  backendStatusCache = { up, at: Date.now() };
+  return up;
 }
 
 async function fetchBackendQualities(url) {
@@ -2214,8 +2317,11 @@ async function buildOverlayOptions(tabId, sender, info) {
 
   const options = [];
   const store = new Map();
+  // Ids are unique per request: the on-video menu caches answers for several
+  // videos at once, so an id must never point at another video's stream.
+  const reqId = (++overlayRequestSeq).toString(36);
   const add = (group, opt, payload) => {
-    const id = String(options.length + 1);
+    const id = `${reqId}-${options.length + 1}`;
     options.push({ id, group, audio: opt.audio || "sound", title: opt.title, badge: opt.badge || null, meta: opt.meta || "", size: opt.size || "" });
     store.set(id, payload);
   };
@@ -2248,23 +2354,89 @@ async function buildOverlayOptions(tabId, sender, info) {
       const card = registry.find((v) => v.type === "youtube");
       const qualities = (card && card.qualities && card.qualities.length && card.qualities[0].label)
         ? card.qualities
-        : (await fetchBackendQualities(tabUrl)) || ["Best", "1080p", "720p", "480p", "360p"].map((r) => ({ resolution: r }));
+        : (await Promise.race([fetchBackendQualities(tabUrl), new Promise((r) => setTimeout(() => r(null), 2500))]))
+          || ["Best", "1080p", "720p", "480p", "360p"].map((r) => ({ resolution: r }));
       addBackend("YouTube", qualities);
     }
-    return finishOverlayOptions(tabId, options, store, { backendNeeded: !(await backendUp()) });
+    return finishOverlayOptions(tabId, options, store, { backendNeeded: !(await backendUp()), match: "exact" });
   }
 
   // 2. Direct streams that belong to this exact video element.
+  //    a) the element plays a plain file URL, or
+  //    b) mse-tap.js saw which files were appended to this element's MediaSource
+  //       (Instagram/Facebook/Reddit style players with a blob: src).
+  //    Only when neither is known do we fall back to matching by duration.
   const direct = registry.filter((v) => v.url && !["hls", "dash", "youtube", "ytdlp", "spotify", "vimeo"].includes(v.type));
+  const norm = (u) => stripRangeParams(String(u || "")).split("#")[0];
+  const streams = info.streams || null;
+  const tracks = (streams && Array.isArray(streams.tracks)) ? streams.tracks : [];
+  const trackKind = (t) => {
+    const m = String(t.mime || "").toLowerCase();
+    if (m.startsWith("audio/")) return "audio";
+    if (/mp4a|opus|vorbis|ac-3|ec-3|flac/.test(m)) return "muxed";
+    return "video";
+  };
+  // Instagram/Facebook (Meta CDN) files carry the post's asset id in "efg".
+  const assetOf = (u) => { const h = u ? decodeEfgHints(u) : null; return h && h.assetId ? String(h.assetId) : null; };
+  const pathOf = (u) => { try { return new URL(u).pathname; } catch (e) { return String(u || ""); } };
+  // Segmented streams (HLS/DASH segments) append many distinct files.  Meta's
+  // per-quality files are whole files, even when the player switches quality.
+  const isSegmented = (t) => !assetOf(t.current) && (t.distinct > 3 || /\.(ts|m4s|aac)$/i.test(pathOf(t.current)));
+  const videoTracks = tracks.filter((t) => trackKind(t) !== "audio");
+  const audioTracks = tracks.filter((t) => trackKind(t) === "audio");
+  const elementUrls = new Set();
+  if (info.src && !info.src.startsWith("blob:")) elementUrls.add(norm(info.src));
+  tracks.filter((t) => !isSegmented(t)).forEach((t) => (t.urls || []).forEach((u) => elementUrls.add(norm(u))));
+
   let matched = [];
-  if (info.src && !info.src.startsWith("blob:")) {
-    const want = stripRangeParams(info.src).split("#")[0];
-    matched = direct.filter((v) => stripRangeParams(v.url).split("#")[0] === want);
+  let match = "none";
+  const exactAudio = audioTracks.find((t) => !isSegmented(t) && t.current);
+  // Pair with the audio file this element is actually playing.
+  const pairAudio = (list) => exactAudio
+    ? list.map((v) => (v.audioUrl || v.hasAudio === false) ? { ...v, audioUrl: norm(exactAudio.current) } : v)
+    : list;
+
+  // a) the very file this element plays
+  if (elementUrls.size) {
+    matched = direct.filter((v) => elementUrls.has(norm(v.url)));
+    if (!matched.length) matched = direct.filter((v) => v.audioUrl && elementUrls.has(norm(v.audioUrl)));
   }
+  // b) the same post in another quality.  The extension keeps one entry per
+  //    post (its best quality) while the player often streams a lower one.
+  const elementAssets = new Set([...elementUrls, ...tracks.flatMap((t) => t.urls || [])].map(assetOf).filter(Boolean));
+  if (!matched.length && elementAssets.size) {
+    matched = direct.filter((v) => {
+      const id = v.assetId ? String(v.assetId) : (assetOf(v.url) || assetOf(v.audioUrl));
+      return id && elementAssets.has(id);
+    });
+  }
+  if (matched.length) { matched = pairAudio(matched); match = "exact"; }
+
+  // c) the element's files are known but not in the list yet (still being
+  //    probed): build the option straight from what the element is playing.
+  if (!matched.length && videoTracks.length && videoTracks.every((t) => !isSegmented(t) && t.current)) {
+    const vt = videoTracks[0];
+    const at = exactAudio;
+    const probe = await Promise.race([getTrackInfo(vt.current), new Promise((r) => setTimeout(() => r(null), 600))]);
+    const synth = {
+      type: "mp4",
+      url: norm(vt.current),
+      audioUrl: at ? norm(at.current) : null,
+      hasAudio: at ? true : trackKind(vt) === "muxed" ? true : (probe ? !!probe.hasAudio : null),
+      sizeBytes: probe && probe.totalSize ? probe.totalSize : null,
+      resolution: info.width && info.height ? `${info.width}x${info.height}` : "",
+      pageTitle: tabTitle,
+      frameId
+    };
+    if (synth.hasAudio !== false || synth.audioUrl) { matched = [synth]; match = "exact"; }
+  }
+
+  // d) fall back to the video's length (works for most reels/feeds).
   if (!matched.length && info.pageVideos && info.pageVideos.videos && info.pageVideos.videos.length) {
     const cards = direct.filter((v) => v.durationSec).map((v) => ({ key: v.url, durationSec: v.durationSec }));
     const matches = matchCardsToPageVideos(cards, info.pageVideos);
     matched = direct.filter((v) => (matches.get(v.url) || {}).state === "playing");
+    if (matched.length) { matched = pairAudio(matched); match = "duration"; }
   }
   const pageTitleFor = (v) => (v.pageTitle && v.pageTitle !== "Video Stream" ? v.pageTitle : tabTitle);
   const addDirect = (v, group) => {
@@ -2287,11 +2459,24 @@ async function buildOverlayOptions(tabId, sender, info) {
       }, { kind: "direct", url: v.url, expectedSize: v.sizeBytes || null, title, frameId: v.frameId || frameId });
     }
   };
-  [...matched].sort((a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0)).forEach((v) => addDirect(v, "This video"));
+  const resRank = (v) => { const m = /^(\d+)x(\d+)$/.exec(v.resolution || ""); return m ? Math.min(+m[1], +m[2]) : 0; };
+  [...matched].sort((a, b) => resRank(b) - resRank(a) || (b.sizeBytes || 0) - (a.sizeBytes || 0)).forEach((v) => addDirect(v, "This video"));
 
   // 3. HLS streams on the page (adaptive players such as Twitter/X, news sites).
+  //    When the element's segments are known, keep only the playlists they come from.
   if (!matched.length) {
-    registry.filter((v) => v.type === "hls").forEach((v) => {
+    let hlsList = registry.filter((v) => v.type === "hls");
+    const segUrls = videoTracks.filter(isSegmented).flatMap((t) => t.urls || []);
+    if (segUrls.length && hlsList.length > 1) {
+      const dir = (u) => { try { const x = new URL(u); return x.origin + x.pathname.replace(/[^/]*$/, ""); } catch (e) { return ""; } };
+      const segDirs = new Set(segUrls.map(dir));
+      const segHosts = new Set(segUrls.map((u) => { try { return new URL(u).host; } catch (e) { return ""; } }));
+      const own = hlsList.filter((v) => segDirs.has(dir(v.url)) || (v.qualities || []).some((q) => q.url && segDirs.has(dir(q.url))));
+      const sameHost = hlsList.filter((v) => { try { return segHosts.has(new URL(v.url).host); } catch (e) { return false; } });
+      if (own.length) { hlsList = own; match = "exact"; }
+      else if (sameHost.length) hlsList = sameHost;
+    }
+    hlsList.forEach((v) => {
       const group = v.pageTitle && v.pageTitle !== "Video Stream" ? v.pageTitle.slice(0, 40) : "Stream";
       const qualities = [...(v.qualities || [])].sort((a, b) => (parseInt(b.resolution) || 0) - (parseInt(a.resolution) || 0));
       if (!qualities.length) {
@@ -2299,9 +2484,9 @@ async function buildOverlayOptions(tabId, sender, info) {
           { kind: "hls", url: v.url, qualityTitle: "Auto", frameId: v.frameId || frameId });
       }
       qualities.forEach((q) => {
-        const label = q.resolution && /^\d+x\d+$/.test(q.resolution)
-          ? `${Math.min(...q.resolution.split("x").map(Number))}p`
-          : (q.resolution || q.quality);
+        const label = q.quality && q.quality !== "Unknown"
+          ? q.quality
+          : (q.resolution && /^\d+x\d+$/.test(q.resolution) ? `${Math.min(...q.resolution.split("x").map(Number))}p` : (q.resolution || "Auto"));
         const mbps = q.bandwidth ? `${(q.bandwidth / 1e6).toFixed(1)} Mbps` : "";
         const est = q.bandwidth && info.duration ? `~${formatOverlaySize((q.bandwidth / 8) * info.duration)}` : "";
         add(group, { audio: "sound", title: label, badge: hdBadge(label), meta: ["HLS", mbps].filter(Boolean).join(" · "), size: est },
@@ -2310,7 +2495,8 @@ async function buildOverlayOptions(tabId, sender, info) {
     });
   }
 
-  // 4. Nothing tied to this element: offer the other streams found on the page.
+  // 4. Nothing could be tied to this element: still list what the page has
+  //    (the menu marks these "Not sure which video" and keeps refining).
   if (!options.length) {
     [...direct].sort((a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0)).slice(0, 4).forEach((v) => addDirect(v, "Other videos on this page"));
   }
@@ -2322,11 +2508,16 @@ async function buildOverlayOptions(tabId, sender, info) {
     addBackend("yt-dlp backend", qualities);
   }
 
-  return finishOverlayOptions(tabId, options, store, { backendNeeded: false });
+  return finishOverlayOptions(tabId, options, store, { backendNeeded: false, match: options.length ? match : "none" });
 }
 
+let overlayRequestSeq = 0;
 function finishOverlayOptions(tabId, options, store, extra) {
-  overlayOptionStore[tabId] = store;
+  // Keep recent answers' options valid (cached menus), dropping the oldest.
+  const all = overlayOptionStore[tabId] instanceof Map ? overlayOptionStore[tabId] : new Map();
+  for (const [id, payload] of store) all.set(id, payload);
+  while (all.size > 240) all.delete(all.keys().next().value);
+  overlayOptionStore[tabId] = all;
   return {
     options,
     busy: !!activeDownloads[tabId],
@@ -2340,12 +2531,13 @@ async function startOverlayDownload(tabId, frameId, optionId) {
   if (!payload) return { success: false, error: "This option has expired. Open the menu again." };
   if (activeDownloads[tabId]) return { success: false, error: "A download is already running in this tab." };
 
-  if (payload.kind === "backend" && !(await isBackendRunning())) {
+  if (payload.kind === "backend" && !(await isBackendRunning({ fresh: true }))) {
     return { success: false, error: "Start the backend first (extension popup → Start Backend)." };
   }
 
   overlayDownloadFrame[tabId] = frameId;
-  switch (payload.kind) {
+  try {
+    switch (payload.kind) {
     case "combined":
       handleCombinedMediaDownload(tabId, payload.videoUrl, payload.audioUrl, payload.title, payload.frameId);
       break;
@@ -2361,6 +2553,12 @@ async function startOverlayDownload(tabId, frameId, optionId) {
     default:
       delete overlayDownloadFrame[tabId];
       return { success: false, error: "Unknown option" };
+    }
+  } finally {
+    if (activeDownloads[tabId]) {
+      activeDownloads[tabId].source = "button";
+      if (payload.title) activeDownloads[tabId].title = payload.title;
+    }
   }
   return { success: true };
 }

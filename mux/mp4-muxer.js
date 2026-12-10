@@ -559,7 +559,9 @@ export function remuxFragmentedMp4(videoInit, audioInit, videoSegments, audioSeg
     }
   }
 
-  return new Blob(finalBuffers, { type: "video/mp4" });
+  // Players that read the header length (Android gallery, many phone apps) show
+  // 0:00 for a fragmented file and seek poorly, so save a regular MP4 instead.
+  return finalizeMergedMp4(finalBuffers);
 }
 
 // Walks every moof/traf/tfhd in `buffer`.  Sets track_ID when `trackId` is
@@ -667,4 +669,261 @@ function rewriteTfhdTrackId(buffer, targetTrackId) {
 
     offset += (boxSize === 0 ? len - offset : actualSize);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Fragmented -> regular MP4.
+//
+// A merged DASH/CMAF file (moov + moof/mdat pairs, mvhd duration 0) plays in
+// browsers, but Android's gallery and many phone players read the length from
+// mvhd/tkhd/mdhd and show 0:00, and with no index (sidx/stbl) they cannot seek
+// cleanly, so scrubbing stutters.  This rewrites the file as an ordinary MP4:
+// full sample tables (stts/ctts/stss/stsc/stsz/stco|co64) in a moov placed
+// before one mdat ("faststart"), with real durations everywhere.  Sample bytes
+// are copied unchanged, so there is no re-encode and no quality change.
+// Returns an ArrayBuffer, or null when the input is not a fragmented MP4.
+export function defragmentMp4(input) {
+  const buf = input instanceof ArrayBuffer ? input : input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength);
+  const dv = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  const typeAt = (at) => String.fromCharCode(u8[at + 4], u8[at + 5], u8[at + 6], u8[at + 7]);
+  const u64 = (at) => dv.getUint32(at) * 0x100000000 + dv.getUint32(at + 4);
+  const children = (start, end) => {
+    const out = [];
+    for (let at = start; at + 8 <= end;) {
+      let size = dv.getUint32(at), header = 8;
+      if (size === 1) { size = u64(at + 8); header = 16; }
+      else if (size === 0) size = end - at;
+      if (size < header || at + size > end) break;
+      out.push({ type: typeAt(at), start: at, end: at + size, body: at + header });
+      at += size;
+    }
+    return out;
+  };
+  const find = (list, type) => list.find((b) => b.type === type);
+
+  const top = children(0, buf.byteLength);
+  const moov = find(top, 'moov');
+  if (!moov || !top.some((b) => b.type === 'moof')) return null;
+  const moovKids = children(moov.body, moov.end);
+  const mvhd = find(moovKids, 'mvhd');
+  if (!mvhd) return null;
+  const mvhdV = u8[mvhd.body];
+  const movieScale = dv.getUint32(mvhd.body + (mvhdV === 1 ? 20 : 12)) || 1000;
+
+  // trex defaults per track
+  const trex = {};
+  const mvex = find(moovKids, 'mvex');
+  if (mvex) for (const b of children(mvex.body, mvex.end)) {
+    if (b.type !== 'trex') continue;
+    trex[dv.getUint32(b.body + 4)] = { duration: dv.getUint32(b.body + 12), size: dv.getUint32(b.body + 16), flags: dv.getUint32(b.body + 20) };
+  }
+
+  // tracks
+  const tracks = {};
+  for (const trak of moovKids.filter((b) => b.type === 'trak')) {
+    const tk = children(trak.body, trak.end);
+    const tkhd = find(tk, 'tkhd'); const mdia = find(tk, 'mdia');
+    if (!tkhd || !mdia) return null;
+    const id = dv.getUint32(tkhd.body + (u8[tkhd.body] === 1 ? 20 : 12));
+    const mdhd = find(children(mdia.body, mdia.end), 'mdhd');
+    const scale = mdhd ? dv.getUint32(mdhd.body + (u8[mdhd.body] === 1 ? 20 : 12)) : movieScale;
+    tracks[id] = { id, trak, scale, samples: [], chunks: [] };
+  }
+
+  // walk fragments
+  for (const moof of top.filter((b) => b.type === 'moof')) {
+    let prevEnd = moof.start;
+    for (const traf of children(moof.body, moof.end).filter((b) => b.type === 'traf')) {
+      const tb = children(traf.body, traf.end);
+      const tfhd = find(tb, 'tfhd');
+      if (!tfhd) continue;
+      const tf = dv.getUint32(tfhd.body) & 0xffffff;
+      const id = dv.getUint32(tfhd.body + 4);
+      const T = tracks[id];
+      if (!T) continue;
+      const d = trex[id] || { duration: 0, size: 0, flags: 0 };
+      let p = tfhd.body + 8;
+      let base = moof.start;
+      if (tf & 0x1) { base = u64(p); p += 8; }
+      else if (!(tf & 0x20000)) base = prevEnd;   // ISO 14496-12: continues after the previous traf's data
+      if (tf & 0x2) p += 4;
+      const defDur = (tf & 0x8) ? dv.getUint32((p += 4) - 4) : d.duration;
+      const defSize = (tf & 0x10) ? dv.getUint32((p += 4) - 4) : d.size;
+      const defFlags = (tf & 0x20) ? dv.getUint32((p += 4) - 4) : d.flags;
+      if (tf & 0x10000) continue; // duration-is-empty
+      let cursor = base;
+      for (const trun of tb.filter((b) => b.type === 'trun')) {
+        const v = u8[trun.body];
+        const rf = dv.getUint32(trun.body) & 0xffffff;
+        const n = dv.getUint32(trun.body + 4);
+        let q = trun.body + 8;
+        if (rf & 0x1) { cursor = base + dv.getInt32(q); q += 4; }
+        let firstFlags = null;
+        if (rf & 0x4) { firstFlags = dv.getUint32(q); q += 4; }
+        const chunk = { offset: cursor, size: 0, count: n };
+        for (let i = 0; i < n; i++) {
+          const dur = (rf & 0x100) ? dv.getUint32((q += 4) - 4) : defDur;
+          const size = (rf & 0x200) ? dv.getUint32((q += 4) - 4) : defSize;
+          let flags = (rf & 0x400) ? dv.getUint32((q += 4) - 4) : defFlags;
+          if (i === 0 && firstFlags !== null) flags = firstFlags;
+          const cto = (rf & 0x800) ? (v === 1 ? dv.getInt32((q += 4) - 4) : dv.getUint32((q += 4) - 4)) : 0;
+          T.samples.push({ dur, size, cto, sync: !(flags & 0x10000) });
+          chunk.size += size;
+        }
+        if (n) T.chunks.push(chunk);
+        cursor += chunk.size;
+        if (cursor > buf.byteLength) throw new Error('Fragment data runs past the end of the file.');
+      }
+      prevEnd = cursor;
+    }
+  }
+  const ids = Object.keys(tracks).map(Number);
+  if (!ids.length || ids.some((id) => !tracks[id].samples.length)) return null;
+
+  // box writers
+  const box = (type, ...parts) => {
+    const len = 8 + parts.reduce((s, p) => s + p.length, 0);
+    const out = new Uint8Array(len);
+    new DataView(out.buffer).setUint32(0, len);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    let at = 8; for (const p of parts) { out.set(p, at); at += p.length; }
+    return out;
+  };
+  const words = (arr, ver = 0) => {            // full box payload: version/flags + 32-bit words
+    const out = new Uint8Array(4 + arr.length * 4); const v = new DataView(out.buffer);
+    v.setUint32(0, ver << 24); arr.forEach((w, i) => v.setUint32(4 + i * 4, w >>> 0)); return out;
+  };
+  const copy = (b) => u8.slice(b.start, b.end);
+  const setDuration = (bytes, ver, at32, at64, value) => {
+    const v = new DataView(bytes.buffer, bytes.byteOffset);
+    if (ver === 1) { v.setUint32(at64, Math.floor(value / 0x100000000)); v.setUint32(at64 + 4, value % 0x100000000); }
+    else v.setUint32(at32, Math.min(value, 0xffffffff));
+  };
+
+  for (const id of ids) {
+    const T = tracks[id];
+    T.mediaDur = T.samples.reduce((s, x) => s + x.dur, 0);
+    T.movieDur = Math.round(T.mediaDur * movieScale / T.scale);
+  }
+  const movieDur = Math.max(...ids.map((id) => tracks[id].movieDur));
+  const mdatPayload = ids.reduce((s, id) => s + tracks[id].chunks.reduce((a, c) => a + c.size, 0), 0);
+  const big = mdatPayload + buf.byteLength > 0xfff00000;   // offsets may pass 4 GB -> co64
+
+  const buildStbl = (T, stbl, chunkOffsets) => {
+    const s = T.samples;
+    const stts = []; for (const x of s) { const l = stts[stts.length - 1]; if (l && l[1] === x.dur) l[0]++; else stts.push([1, x.dur]); }
+    const out = [copy(find(children(stbl.body, stbl.end), 'stsd'))];
+    out.push(box('stts', words([stts.length, ...stts.flat()])));
+    if (s.some((x) => x.cto)) {
+      const ct = []; for (const x of s) { const l = ct[ct.length - 1]; if (l && l[1] === x.cto) l[0]++; else ct.push([1, x.cto]); }
+      out.push(box('ctts', words([ct.length, ...ct.flat()], s.some((x) => x.cto < 0) ? 1 : 0)));
+    }
+    if (s.some((x) => !x.sync)) {
+      const ss = []; s.forEach((x, i) => { if (x.sync) ss.push(i + 1); });
+      out.push(box('stss', words([ss.length, ...ss])));
+    }
+    const sc = []; T.chunks.forEach((c, i) => { const l = sc[sc.length - 1]; if (!l || l[1] !== c.count) sc.push([i + 1, c.count, 1]); });
+    out.push(box('stsc', words([sc.length, ...sc.flat()])));
+    out.push(box('stsz', words([0, s.length, ...s.map((x) => x.size)])));
+    if (big) {
+      const p = new Uint8Array(8 + chunkOffsets.length * 8); const v = new DataView(p.buffer);
+      v.setUint32(4, chunkOffsets.length);
+      chunkOffsets.forEach((o, i) => { v.setUint32(8 + i * 8, Math.floor(o / 0x100000000)); v.setUint32(12 + i * 8, o % 0x100000000); });
+      out.push(box('co64', p));
+    } else out.push(box('stco', words([chunkOffsets.length, ...chunkOffsets])));
+    return box('stbl', ...out);
+  };
+
+  const buildMoov = (offsetsById) => {
+    const parts = [];
+    for (const b of moovKids) {
+      if (b.type === 'mvex') continue;
+      if (b.type === 'mvhd') { const m = copy(b); setDuration(m, mvhdV, 8 + 16, 8 + 24, movieDur); parts.push(m); continue; }
+      if (b.type !== 'trak') { parts.push(copy(b)); continue; }
+      const T = Object.values(tracks).find((t) => t.trak.start === b.start);
+      const trakParts = [];
+      for (const c of children(b.body, b.end)) {
+        if (c.type === 'tkhd') { const m = copy(c); setDuration(m, u8[c.body], 8 + 20, 8 + 28, T.movieDur); trakParts.push(m); }
+        else if (c.type === 'mdia') {
+          const mdiaParts = [];
+          for (const m of children(c.body, c.end)) {
+            if (m.type === 'mdhd') { const x = copy(m); setDuration(x, u8[m.body], 8 + 16, 8 + 24, T.mediaDur); mdiaParts.push(x); }
+            else if (m.type === 'minf') {
+              const minfParts = children(m.body, m.end).map((k) => (k.type === 'stbl' ? buildStbl(T, k, offsetsById[T.id]) : copy(k)));
+              mdiaParts.push(box('minf', ...minfParts));
+            } else mdiaParts.push(copy(m));
+          }
+          trakParts.push(box('mdia', ...mdiaParts));
+        } else if (c.type === 'edts') {
+          // Fragmented files often carry an edit with segment_duration 0, meaning
+          // "to the end".  In a regular MP4 that is a zero-length edit and players
+          // drop the track (audio goes silent), so give it the real length.
+          const e = copy(c); const ev = new DataView(e.buffer);
+          for (const k of children(c.body, c.end)) {
+            if (k.type !== 'elst') continue;
+            const ver = u8[k.body], n = dv.getUint32(k.body + 4), step = ver === 1 ? 20 : 12;
+            let at = k.body + 8 - c.start;                      // position inside the copied edts
+            for (let i = 0; i < n; i++, at += step) {
+              const seg = ver === 1 ? ev.getUint32(at) * 0x100000000 + ev.getUint32(at + 4) : ev.getUint32(at);
+              const mt = ver === 1 ? ev.getInt32(at + 8) * 0x100000000 + ev.getUint32(at + 12) : ev.getInt32(at + 4);
+              if (seg !== 0 || mt < 0) continue;
+              const len = Math.max(0, Math.round((T.mediaDur - mt) * movieScale / T.scale));
+              if (ver === 1) { ev.setUint32(at, Math.floor(len / 0x100000000)); ev.setUint32(at + 4, len % 0x100000000); }
+              else ev.setUint32(at, Math.min(len, 0xffffffff));
+            }
+          }
+          trakParts.push(e);
+        } else trakParts.push(copy(c));
+      }
+      parts.push(box('trak', ...trakParts));
+    }
+    return box('moov', ...parts);
+  };
+
+  // chunks keep the original interleaving order inside the new mdat
+  const order = [];
+  for (const id of ids) tracks[id].chunks.forEach((c) => order.push({ id, c }));
+  order.sort((a, b) => a.c.offset - b.c.offset);
+
+  const ftyp = box('ftyp', new Uint8Array([105, 115, 111, 109, 0, 0, 2, 0, 105, 115, 111, 109, 105, 115, 111, 50, 109, 112, 52, 49])); // isom, 512, [isom iso2 mp41]
+  const dummy = {}; for (const id of ids) dummy[id] = tracks[id].chunks.map(() => 0);
+  const moovSize = buildMoov(dummy).length;                       // offsets don't change the size
+  const mdatHeader = mdatPayload + 8 > 0xffffffff ? 16 : 8;
+  let pos = ftyp.length + moovSize + mdatHeader;
+  const offsets = {}; for (const id of ids) offsets[id] = [];
+  for (const o of order) { o.c.newOffset = pos; pos += o.c.size; }
+  for (const id of ids) offsets[id] = tracks[id].chunks.map((c) => c.newOffset);
+  const moovBytes = buildMoov(offsets);
+
+  const out = new Uint8Array(ftyp.length + moovBytes.length + mdatHeader + mdatPayload);
+  const ov = new DataView(out.buffer);
+  let at = 0;
+  out.set(ftyp, at); at += ftyp.length;
+  out.set(moovBytes, at); at += moovBytes.length;
+  if (mdatHeader === 16) { ov.setUint32(at, 1); ov.setUint32(at + 8, Math.floor((mdatPayload + 16) / 0x100000000)); ov.setUint32(at + 12, (mdatPayload + 16) % 0x100000000); }
+  else ov.setUint32(at, mdatPayload + 8);
+  out.set([109, 100, 97, 116], at + 4); at += mdatHeader;
+  for (const o of order) { out.set(u8.subarray(o.c.offset, o.c.offset + o.c.size), at); at += o.c.size; }
+  return out.buffer;
+}
+
+// Joins a merged fragmented output and converts it to a regular MP4.  Runs
+// synchronously so remuxFragmentedMp4 keeps returning a Blob.  Very large files
+// (over ~1.5 GB, where a second in-memory copy could exhaust the tab) and any
+// conversion error keep the fragmented file, so a download is never lost.
+function finalizeMergedMp4(parts) {
+  const total = parts.reduce((s, p) => s + p.byteLength, 0);
+  if (total < 1.5 * 1024 * 1024 * 1024) {
+    try {
+      const joined = new Uint8Array(total);
+      let at = 0;
+      for (const p of parts) { joined.set(new Uint8Array(p), at); at += p.byteLength; }
+      const fixed = defragmentMp4(joined.buffer);
+      if (fixed) return new Blob([fixed], { type: 'video/mp4' });
+    } catch (err) {
+      console.warn('[Muxer] Could not convert to a regular MP4; saving the fragmented file.', err);
+    }
+  }
+  return new Blob(parts, { type: 'video/mp4' });
 }

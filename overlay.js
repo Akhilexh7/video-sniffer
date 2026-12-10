@@ -115,105 +115,214 @@
     button { font: inherit; color: inherit; }
   `;
 
+  // Motion language: springy scale for things that appear, a soft ease-out for
+  // things that grow, and nothing that moves without a reason.  All of it is
+  // switched off under prefers-reduced-motion.
+  const EASE_SPRING = "cubic-bezier(0.34, 1.56, 0.64, 1)";
+  const EASE_OUT = "cubic-bezier(0.2, 0.9, 0.25, 1)";
+
   const TRIGGER_STYLE = `
     ${TOKENS}
     .trigger {
-      position: relative; width: var(--trigger-size, ${DEFAULT_TRIGGER_SIZE}px); height: var(--trigger-size, ${DEFAULT_TRIGGER_SIZE}px); border-radius: 50%;
-      display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer; overflow: hidden;
-      background-color: rgba(15, 15, 18, 0.38);
-      -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
-      border: 0;
-      outline: none;
-      box-shadow: none;
-      color: rgba(255, 255, 255, 0.92); pointer-events: auto;
-      opacity: 0; transform: scale(0.9); visibility: hidden;
-      transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease, visibility 0s linear 0.18s, background-color 0.2s ease;
+      position: absolute; top: 0; right: 0;
+      height: var(--trigger-size, ${DEFAULT_TRIGGER_SIZE}px);
+      min-width: var(--trigger-size, ${DEFAULT_TRIGGER_SIZE}px);
+      max-width: var(--trigger-size, ${DEFAULT_TRIGGER_SIZE}px);
+      display: flex; flex-direction: row-reverse; align-items: center;
+      padding: 0; margin: 0; border: 0; outline: none; cursor: pointer; overflow: hidden;
+      border-radius: 999px;
+      font: 600 12.5px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, "Segoe UI", system-ui, sans-serif;
+      letter-spacing: -0.01em;
+      color: rgba(255, 255, 255, 0.97);
+      background-color: rgba(16, 16, 20, 0.42);
+      -webkit-backdrop-filter: blur(16px) saturate(180%); backdrop-filter: blur(16px) saturate(180%);
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.22),
+                  0 10px 26px -10px rgba(0, 0, 0, 0.55), 0 2px 6px -2px rgba(0, 0, 0, 0.3);
+      pointer-events: auto;
+      opacity: 0; visibility: hidden; transform: scale(0.55);
+      transition: max-width 0.38s ${EASE_OUT}, background-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease,
+                  transform 0.3s ${EASE_OUT}, opacity 0.18s ease, visibility 0s linear 0.3s;
     }
-    .trigger.visible { opacity: var(--trigger-opacity, 1); transform: scale(1); visibility: visible; transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease, background-color 0.2s ease; }
-    .trigger.visible:hover { opacity: 1; background-color: rgba(15, 15, 18, 0.58); transform: scale(1.04); }
-    .trigger.visible:active { transform: scale(0.96); }
-    .trigger.no-bg { background-color: transparent; -webkit-backdrop-filter: none; backdrop-filter: none; }
-    .trigger.no-bg:hover { background-color: transparent; transform: scale(1.1); }
+    :host(.anchor-left) .trigger { right: auto; left: 0; flex-direction: row; }
+    .trigger.visible {
+      opacity: var(--trigger-opacity, 1); visibility: visible; transform: none;
+      transition: max-width 0.38s ${EASE_OUT}, background-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease,
+                  transform 0.5s ${EASE_SPRING}, opacity 0.2s ease, visibility 0s;
+    }
+    .trigger.visible:hover, .trigger.visible.expanded {
+      opacity: 1; max-width: calc(var(--trigger-size, ${DEFAULT_TRIGGER_SIZE}px) + var(--label-w, 84px));
+      background-color: rgba(16, 16, 20, 0.68);
+    }
+    .trigger.visible:focus-visible { box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.95), 0 0 0 4px rgba(0, 0, 0, 0.35); }
+    .trigger.open { background-color: rgba(250, 250, 252, 0.96) !important; color: #111113 !important;
+      box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 12px 30px -10px rgba(0, 0, 0, 0.55); }
+
+    .face {
+      position: relative; flex: 0 0 var(--trigger-size, ${DEFAULT_TRIGGER_SIZE}px);
+      width: var(--trigger-size, ${DEFAULT_TRIGGER_SIZE}px); height: var(--trigger-size, ${DEFAULT_TRIGGER_SIZE}px);
+      display: flex; align-items: center; justify-content: center;
+      transition: transform 0.32s ${EASE_SPRING};
+    }
+    .trigger:active .face { transform: scale(0.84); transition-duration: 0.1s; }
+    .icon, .ok { position: absolute; width: var(--trigger-icon-size, 14px); height: var(--trigger-icon-size, 14px); z-index: 2;
+      transition: transform 0.36s ${EASE_SPRING}, opacity 0.2s ease; }
+    .trigger.visible:hover .icon { animation: nudge 0.7s ${EASE_SPRING}; }
+    @keyframes nudge { 0% { transform: translateY(0); } 35% { transform: translateY(2.5px); } 100% { transform: translateY(0); } }
+    .ok { opacity: 0; transform: scale(0.6); stroke-dasharray: 26; stroke-dashoffset: 26; }
+    .trigger.done .icon { opacity: 0; transform: scale(0.5); }
+    .trigger.done .ok { opacity: 1; transform: none; animation: draw 0.5s ${EASE_OUT} 0.08s forwards; }
+    @keyframes draw { to { stroke-dashoffset: 0; } }
+    .trigger.done { animation: pulse 0.9s ease-out; }
+    @keyframes pulse { from { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.6); } to { box-shadow: 0 0 0 14px rgba(255, 255, 255, 0); } }
+
+    .ring { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); pointer-events: none;
+      opacity: 0; transition: opacity 0.25s ease; z-index: 1; }
+    .ring .track { stroke: currentColor; opacity: 0.22; }
+    .ring .bar { stroke: currentColor; stroke-linecap: round; transition: stroke-dashoffset 0.4s ${EASE_OUT}; }
+    .trigger.busy .ring { opacity: 1; }
+    .trigger.busy.indeterminate .ring { animation: spin 0.9s linear infinite; }
+    @keyframes spin { from { transform: rotate(-90deg); } to { transform: rotate(270deg); } }
+    .trigger.busy .icon { transform: scale(0.72); }
+
+    .label { flex: 0 0 auto; padding: 0 2px 0 14px; white-space: nowrap; opacity: 0; transform: translateX(8px);
+      font-variant-numeric: tabular-nums; transition: opacity 0.16s ease, transform 0.38s ${EASE_OUT}; }
+    :host(.anchor-left) .label { padding: 0 14px 0 2px; transform: translateX(-8px); }
+    .trigger.visible:hover .label, .trigger.visible.expanded .label { opacity: 1; transform: none; transition-delay: 0.06s; }
+
+    .trigger.no-bg { background-color: transparent !important; -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none;
+      max-width: var(--trigger-size, ${DEFAULT_TRIGGER_SIZE}px) !important; }
+    .trigger.no-bg .label { display: none; }
+    .trigger.no-bg.visible:hover .face { transform: scale(1.12); }
+    .trigger.no-bg .icon, .trigger.no-bg .ok { filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.65)); }
     .trigger.ink-white { color: rgba(255, 255, 255, 0.98); }
-    .trigger.ink-dark { color: rgba(17, 17, 19, 0.92); }
-    .trigger.no-bg .icon { filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.65)); }
+    .trigger.ink-dark { color: rgba(17, 17, 19, 0.92); background-color: rgba(255, 255, 255, 0.55); }
+    .trigger.ink-dark.visible:hover, .trigger.ink-dark.visible.expanded { background-color: rgba(255, 255, 255, 0.8); }
     .trigger.no-bg.ink-dark .icon { filter: drop-shadow(0 1px 2px rgba(255, 255, 255, 0.65)); }
-    .trigger .icon { position: relative; z-index: 2; width: var(--trigger-icon-size, 14px); height: var(--trigger-icon-size, 14px); }
-    .ring { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); pointer-events: none; opacity: 0; transition: opacity 0.22s ease; z-index: 1; }
-    .ring.active { opacity: 1; animation: blink 1.6s ease-in-out infinite; }
-    .ring circle { transition: stroke-dashoffset 0.16s linear; }
-    @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.65; } }
+
+    @media (prefers-reduced-motion: reduce) {
+      .trigger, .face, .icon, .ok, .label, .ring, .ring .bar { transition-duration: 0.01ms !important; animation: none !important; }
+      .trigger.done .ok { stroke-dashoffset: 0; }
+    }
   `;
 
   const PORTAL_STYLE = `
     ${TOKENS}
     .ui { font: 400 12px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, "Segoe UI", system-ui, sans-serif; color: var(--primary-ink); }
 
-    /* Popover */
+    /* Popover: grows out of the button that opened it */
     .popover {
       position: fixed; z-index: 2147483647; width: 320px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px);
-      display: flex; flex-direction: column; border-radius: 16px; overflow: hidden;
+      display: flex; flex-direction: column; border-radius: 18px; overflow: hidden;
       background-color: var(--glass-surface);
-      -webkit-backdrop-filter: blur(28px) saturate(160%); backdrop-filter: blur(28px) saturate(160%);
+      -webkit-backdrop-filter: blur(30px) saturate(180%); backdrop-filter: blur(30px) saturate(180%);
       border: 1px solid var(--glass-border);
       box-shadow: var(--glass-shadow), var(--glass-specular);
       pointer-events: auto;
-      opacity: 0; transform: translateY(-6px) scale(0.97); visibility: hidden;
-      transition: opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1), transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0.24s;
+      transform-origin: var(--origin, 100% 0);
+      opacity: 0; transform: scale(0.86); visibility: hidden;
+      transition: opacity 0.14s ease, transform 0.22s ${EASE_OUT}, visibility 0s linear 0.22s;
     }
-    .popover.open { opacity: 1; transform: none; visibility: visible; transition: opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1), transform 0.24s cubic-bezier(0.22, 1, 0.36, 1); }
+    .popover.open { opacity: 1; transform: none; visibility: visible;
+      transition: opacity 0.16s ease, transform 0.46s ${EASE_SPRING}; }
     .head, .label-row, .foot { flex-shrink: 0; }
-    .head { padding: 14px 14px 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .head-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
-    .head h2 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; color: var(--primary-ink); }
-    .pill { padding: 2px 8px; font-size: 11px; font-weight: 500; border-radius: 999px; background: var(--pill-bg); color: var(--pill-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 180px; }
-    .icon-btn { width: 28px; height: 28px; border-radius: 50%; border: 0; display: flex; align-items: center; justify-content: center; cursor: pointer; background: var(--icon-btn-bg); color: var(--secondary-ink); transition: background-color 0.16s, color 0.16s; flex-shrink: 0; }
-    .icon-btn:hover { background: var(--icon-btn-hover); color: var(--primary-ink); }
 
-    .label-row { padding: 4px 14px 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .micro { font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.06em; color: var(--tertiary-ink); }
-    .micro-right { font-size: 11px; font-weight: 500; color: var(--tertiary-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 160px; }
+    .head { padding: 12px 12px 10px; display: flex; align-items: center; gap: 11px; }
+    .thumb { position: relative; width: 44px; height: 44px; flex-shrink: 0; border-radius: 11px; overflow: hidden;
+      background: var(--pill-bg); box-shadow: inset 0 0 0 1px var(--divider); }
+    .thumb canvas { width: 100%; height: 100%; display: block; opacity: 0; transform: scale(1.08); transition: opacity 0.3s ease, transform 0.5s ${EASE_OUT}; }
+    .thumb canvas.ready { opacity: 1; transform: none; }
+    .thumb .dur { position: absolute; right: 3px; bottom: 3px; padding: 1px 4px; border-radius: 5px; font-size: 9.5px; font-weight: 600;
+      color: #fff; background: rgba(0, 0, 0, 0.62); }
+    .head-text { flex: 1; min-width: 0; }
+    .h-title { font-size: 13px; font-weight: 600; letter-spacing: -0.01em; color: var(--primary-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .h-sub { margin-top: 2px; font-size: 11px; color: var(--secondary-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .icon-btn { width: 28px; height: 28px; border-radius: 50%; border: 0; display: flex; align-items: center; justify-content: center; cursor: pointer;
+      background: var(--icon-btn-bg); color: var(--secondary-ink); transition: background-color 0.16s, color 0.16s, transform 0.3s ${EASE_SPRING}; flex-shrink: 0; }
+    .icon-btn:hover { background: var(--icon-btn-hover); color: var(--primary-ink); }
+    .icon-btn:active { transform: scale(0.88); }
+
+    .label-row { padding: 2px 16px 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .micro { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.07em; color: var(--tertiary-ink); }
+    .match { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 500; color: var(--secondary-ink); white-space: nowrap; }
+    .match svg { width: 12px; height: 12px; }
+    .match.ok { color: var(--primary-ink); }
+    .match.warn { color: var(--danger-ink); }
 
     .list { flex: 1; min-height: 0; padding: 0 8px 8px; display: flex; flex-direction: column; gap: 2px; max-height: 300px; overflow-y: auto; scrollbar-width: thin; }
-    .group { padding: 8px 8px 2px; font-size: 10.5px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.06em; color: var(--tertiary-ink); text-align: center; }
-    .row { position: relative; overflow: hidden; width: 100%; padding: 10px 12px; border: 0; border-radius: 12px; background: none; cursor: pointer; display: flex; align-items: center; justify-content: center; text-align: center; transition: background-color 0.16s ease, transform 0.12s ease, opacity 0.16s; }
+    .list.animate .row { animation: rowIn 0.46s ${EASE_OUT} backwards; animation-delay: calc(var(--i, 0) * 40ms + 70ms); }
+    @keyframes rowIn { from { opacity: 0; transform: translateY(10px) scale(0.98); } to { opacity: 1; transform: none; } }
+    .group { padding: 8px 8px 3px; font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.07em; color: var(--tertiary-ink); }
+    .row { position: relative; overflow: hidden; width: 100%; padding: 9px 10px 9px 12px; border: 0; border-radius: 12px; background: none; cursor: pointer;
+      display: flex; align-items: center; gap: 10px; text-align: left;
+      transition: background-color 0.16s ease, transform 0.3s ${EASE_SPRING}, opacity 0.2s; }
     .row:hover { background: var(--row-hover); }
-    .row:active { background: var(--row-active); transform: scale(0.992); }
+    .row:active { background: var(--row-active); transform: scale(0.98); transition-duration: 0.1s; }
     .row:disabled { cursor: default; }
-    .row.dim { opacity: 0.45; }
-    .row .fill { position: absolute; inset: 0; background: var(--row-fill); transform: scaleX(0); transform-origin: left center; transition: transform 0.16s linear; pointer-events: none; will-change: transform; }
-    .row .body { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; }
-    .row .line { display: flex; align-items: center; gap: 8px; }
-    .row .title { font-size: 13px; font-weight: 500; color: var(--primary-ink); }
-    .badge { padding: 1px 6px; font-size: 10px; font-weight: 600; letter-spacing: 0.02em; border-radius: 4px; background: var(--pill-bg); color: var(--pill-ink); }
-    .row .sub { font-size: 11px; color: var(--secondary-ink); }
+    .row.dim { opacity: 0.4; }
+    .row .fill { position: absolute; inset: 0; background: var(--row-fill); transform: scaleX(0); transform-origin: left center;
+      transition: transform 0.35s ${EASE_OUT}; pointer-events: none; will-change: transform; }
+    .r-main { position: relative; z-index: 1; flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+    .row .line { display: flex; align-items: center; gap: 6px; }
+    .row .title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; color: var(--primary-ink); }
+    .badge { padding: 1px 6px; font-size: 9.5px; font-weight: 700; letter-spacing: 0.04em; border-radius: 5px; background: var(--pill-bg); color: var(--pill-ink); }
+    .badge.best { background: var(--primary-ink); color: #ffffff; }
+    :host(.dark) .badge.best { color: #111113; }
+    .row .sub { font-size: 11px; color: var(--secondary-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .act { position: relative; z-index: 1; width: 30px; height: 30px; flex-shrink: 0; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+      background: var(--icon-btn-bg); color: var(--primary-ink); transition: background-color 0.16s ease, color 0.16s ease, transform 0.34s ${EASE_SPRING}; }
+    .act svg { width: 14px; height: 14px; }
+    .row:not(:disabled):hover .act { background: var(--primary-ink); color: #ffffff; transform: scale(1.08); }
+    :host(.dark) .row:not(:disabled):hover .act { color: #111113; }
+    .row.active .act, .row.done .act { background: none; transform: none; color: var(--primary-ink); }
+    .act .pring { width: 26px; height: 26px; transform: rotate(-90deg); }
+    .act .pring .t { stroke: currentColor; opacity: 0.18; }
+    .act .pring .b { stroke: currentColor; stroke-linecap: round; transition: stroke-dashoffset 0.35s ${EASE_OUT}; }
+    .row.done .act svg { stroke-dasharray: 26; stroke-dashoffset: 0; animation: draw 0.45s ${EASE_OUT}; }
+    @keyframes draw { from { stroke-dashoffset: 26; } to { stroke-dashoffset: 0; } }
     .num { font-variant-numeric: tabular-nums; }
-    .strong { color: var(--primary-ink); font-weight: 500; }
+    .strong { color: var(--primary-ink); font-weight: 600; }
 
-    .msg { padding: 14px 16px 16px; text-align: center; color: var(--secondary-ink); font-size: 12px; line-height: 1.45; }
+    .skeleton { padding: 2px 8px 2px; display: flex; flex-direction: column; gap: 2px; }
+    .sk-row { display: flex; align-items: center; gap: 10px; padding: 11px 10px 11px 12px; border-radius: 12px;
+      animation: breathe 1.4s ease-in-out infinite; animation-delay: calc(var(--i, 0) * 180ms); }
+    .sk-lines { flex: 1; display: flex; flex-direction: column; gap: 7px; }
+    .sk-a { height: 11px; width: 38%; border-radius: 6px; background: var(--row-fill); }
+    .sk-b { height: 9px; width: 64%; border-radius: 6px; background: var(--row-hover); }
+    .sk-c { width: 30px; height: 30px; border-radius: 50%; background: var(--row-hover); }
+    @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+    .msg { padding: 10px 18px 16px; text-align: center; color: var(--secondary-ink); font-size: 12px; line-height: 1.45; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+    .msg svg { width: 18px; height: 18px; }
+    .msg.soft { padding-top: 2px; font-size: 11.5px; }
+    .msg.inline { padding: 0 16px 8px; }
     .msg.error { color: var(--danger-ink); }
-    .spinner { width: 14px; height: 14px; margin: 0 auto 8px; border-radius: 50%; border: 1.75px solid var(--divider); border-top-color: var(--primary-ink); animation: spin 0.8s linear infinite; }
-    @keyframes spin { to { transform: rotate(360deg); } }
+    .dots::after { content: ""; display: inline-block; width: 1.2em; text-align: left; animation: dots 1.2s steps(4, end) infinite; }
+    @keyframes dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }
 
-    .foot { padding: 10px 14px; border-top: 1px solid var(--divider); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .foot-btn { display: flex; align-items: center; gap: 8px; border: 0; background: none; cursor: pointer; font-size: 12px; color: var(--secondary-ink); opacity: 0.75; transition: opacity 0.16s; padding: 0; }
+    .foot { padding: 9px 14px; border-top: 1px solid var(--divider); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .foot-btn { display: flex; align-items: center; gap: 7px; border: 0; background: none; cursor: pointer; font-size: 11.5px; color: var(--secondary-ink); opacity: 0.8; transition: opacity 0.16s; padding: 0; }
     .foot-btn:hover { opacity: 1; }
     .foot-btn:hover span { text-decoration: underline; text-underline-offset: 2px; }
     .foot-btn svg { width: 14px; height: 14px; flex-shrink: 0; }
-    .undo { font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: 6px; border: 0; cursor: pointer; background: var(--pill-bg); color: var(--primary-ink); }
+    .undo { font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 7px; border: 0; cursor: pointer; background: var(--pill-bg); color: var(--primary-ink); }
 
     /* Toast */
     .toast {
-      position: fixed; z-index: 2147483647; padding: 8px 14px; border-radius: 12px; display: flex; align-items: center; gap: 8px;
-      font-size: 12px; font-weight: 500; color: var(--primary-ink);
+      position: fixed; z-index: 2147483647; padding: 9px 14px 9px 11px; border-radius: 14px; display: flex; align-items: center; gap: 8px;
+      font-size: 12px; font-weight: 600; color: var(--primary-ink);
       background-color: var(--glass-surface);
-      -webkit-backdrop-filter: blur(28px) saturate(160%); backdrop-filter: blur(28px) saturate(160%);
+      -webkit-backdrop-filter: blur(28px) saturate(180%); backdrop-filter: blur(28px) saturate(180%);
       border: 1px solid var(--glass-border); box-shadow: var(--glass-shadow), var(--glass-specular);
-      opacity: 0; transform: translateY(8px); pointer-events: none; transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+      opacity: 0; transform: translateY(12px) scale(0.95); pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.5s ${EASE_SPRING};
       max-width: 300px;
     }
     .toast.show { opacity: 1; transform: none; }
-    .toast svg { width: 14px; height: 14px; flex-shrink: 0; }
+    .toast svg { width: 15px; height: 15px; flex-shrink: 0; }
+    .toast.show svg.check { stroke-dasharray: 26; animation: draw 0.45s ${EASE_OUT} 0.12s backwards; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .popover, .row, .act, .toast, .sk-row, .list.animate .row, .row .fill, .thumb canvas, .dots::after { transition-duration: 0.01ms !important; animation: none !important; }
+    }
   `;
 
   const DOWNLOAD_ICON_PATHS = {
@@ -233,7 +342,10 @@
     eyeOff: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`,
     stop: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg>`,
     check: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
-    alert: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12.5"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`
+    alert: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12.5"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`,
+    rowDown: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="18"/><polyline points="6.5 12.5 12 18 17.5 12.5"/></svg>`,
+    rowCheck: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
+    toastCheck: `<svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`
   };
 
   // ---------------------------------------------------------------- portal (popover + toast)
@@ -346,7 +458,17 @@
     return Math.max(24, Math.min(56, Math.round(num)));
   }
 
+  function setTriggerLabel(entry, text) {
+    if (!entry || !entry.labelEl) return;
+    if (entry.labelEl.textContent !== text) entry.labelEl.textContent = text;
+    // The pill grows by exactly the label's width (estimated while hidden).
+    const measured = entry.labelEl.scrollWidth;
+    const w = measured > 0 ? measured : Math.ceil(String(text).length * 7.4) + 16;
+    entry.host.style.setProperty("--label-w", `${Math.ceil(w) + 2}px`);
+  }
+
   function applyEntryAppearance(entry) {
+    entry.host.classList.toggle("anchor-left", overlayPosition.endsWith("-left"));
     const iconSize = Math.max(10, Math.round(triggerSize * 0.44));
     entry.host.style.width = `${triggerSize}px`;
     entry.host.style.height = `${triggerSize}px`;
@@ -484,16 +606,21 @@
 
     const root = host.attachShadow({ mode: "closed" });
     root.innerHTML = `<style>${TRIGGER_STYLE}</style>
-      <button class="trigger" type="button" title="Download this video" aria-label="Download this video" aria-expanded="false">
-        <svg class="ring" viewBox="0 0 36 36" aria-hidden="true">
-          <circle cx="18" cy="18" r="${RING_R}" fill="none" stroke="currentColor" stroke-width="3.2" stroke-dasharray="${RING_C.toFixed(3)}" stroke-dashoffset="${RING_C.toFixed(3)}"/>
-        </svg>
-        ${getDownloadIconSvg()}
+      <button class="trigger" type="button" title="Download this video" aria-label="Download this video" aria-haspopup="dialog" aria-expanded="false">
+        <span class="face">
+          <svg class="ring" viewBox="0 0 36 36" aria-hidden="true">
+            <circle class="track" cx="18" cy="18" r="${RING_R}" fill="none" stroke-width="2.6"/>
+            <circle class="bar" cx="18" cy="18" r="${RING_R}" fill="none" stroke-width="2.6" stroke-dasharray="${RING_C.toFixed(3)}" stroke-dashoffset="${RING_C.toFixed(3)}"/>
+          </svg>
+          ${getDownloadIconSvg()}
+          <svg class="ok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+        </span>
+        <span class="label">Download</span>
       </button>`;
 
     const trigger = root.querySelector(".trigger");
     const ringEl = root.querySelector(".ring");
-    const ringCircle = ringEl.querySelector("circle");
+    const ringCircle = ringEl.querySelector(".bar");
 
     const entry = {
       video,
@@ -516,12 +643,16 @@
       if (!entry.hovered) {
         entry.hovered = true;
         if (showOnHover && overlayEnabled && !disabledHere) {
+          positionEntry(entry);
           setEntryVisible(entry, true);
         }
+        clearTimeout(entry.warmTimer);
+        entry.warmTimer = setTimeout(() => { if (entry.hovered) prefetchOptions(entry); }, 450);
       }
     };
     entry.onLeave = () => {
       clearTimeout(entry.hoverTimer);
+      clearTimeout(entry.warmTimer);
       entry.hoverTimer = setTimeout(() => {
         entry.hovered = false;
         const keepVisible = (menuOpen && activeEntry === entry) || (downloadingId && downloadingEntry === entry);
@@ -531,8 +662,17 @@
       }, 180);
     };
 
+    entry.labelEl = root.querySelector(".label");
     applyEntryAppearance(entry);
     attachHoverListeners(entry);
+    setTriggerLabel(entry, "Download");
+    // Ask for this video's options as soon as the pointer reaches the button,
+    // so the menu is ready by the time it is clicked.
+    host.addEventListener("pointerenter", () => {
+      setTriggerLabel(entry, entry.labelEl.textContent);
+      prefetchOptions(entry);
+    }, { passive: true });
+    trigger.addEventListener("focus", () => prefetchOptions(entry));
 
     // Keep clicks/taps on the card icon from toggling playback or following a card link.
     ["pointerdown", "mousedown", "mouseup", "click", "dblclick", "touchstart", "auxclick", "keydown"].forEach((type) => {
@@ -563,6 +703,9 @@
     const entry = entries.get(video);
     if (!entry) return;
     clearTimeout(entry.hoverTimer);
+    clearTimeout(entry.warmTimer);
+    clearTimeout(entry.hideTimer);
+    clearTimeout(entry.doneTimer);
     detachHoverListeners(entry);
     if (resizeObserver) {
       resizeObserver.unobserve(entry.video);
@@ -576,9 +719,27 @@
   }
 
   function setEntryVisible(entry, visible) {
-    entry.host.style.display = visible ? "" : "none";
-    entry.trigger.classList.toggle("visible", visible);
-    if (!visible) entry.trigger.setAttribute("aria-expanded", "false");
+    const shown = entry.trigger.classList.contains("visible");
+    if (visible) {
+      clearTimeout(entry.hideTimer);
+      entry.hideTimer = null;
+      if (entry.host.style.display === "none") {
+        entry.host.style.display = "";
+        void entry.trigger.offsetWidth; // start the entrance from the hidden state
+      }
+      if (!shown) entry.trigger.classList.add("visible");
+      return;
+    }
+    if (shown) {
+      entry.trigger.classList.remove("visible", "open");
+      entry.trigger.setAttribute("aria-expanded", "false");
+    }
+    if (entry.host.style.display !== "none" && !entry.hideTimer) {
+      entry.hideTimer = setTimeout(() => {
+        entry.hideTimer = null;
+        if (!entry.trigger.classList.contains("visible")) entry.host.style.display = "none";
+      }, 320);
+    }
   }
 
   function syncVideos() {
@@ -613,12 +774,14 @@
     for (const video of videos) {
       if (!isEligible(video)) continue;
       const entry = entries.get(video) || createEntry(video);
-      positionEntry(entry);
       const keepVisible = (menuOpen && activeEntry === entry) || (downloadingId && downloadingEntry === entry);
       const allowed = overlayEnabled && !disabledHere && (!showOnHover || entry.hovered);
       const visible = allowed || keepVisible;
+      const wasShown = entry.trigger.classList.contains("visible");
+      if (visible) positionEntry(entry);
       setEntryVisible(entry, visible);
-      if (visible) ensureClickable(entry);
+      entry.tick = (entry.tick || 0) + 1;
+      if (visible && (!wasShown || entry.tick % 4 === 0)) ensureClickable(entry);
     }
 
     if (menuOpen && activeEntry) positionPortal();
@@ -700,6 +863,8 @@
     }
     popover.style.left = `${Math.round(left)}px`;
     popover.style.top = `${Math.round(top)}px`;
+    // Grow out of the button that opened it.
+    popover.style.setProperty("--origin", `${Math.round(b.left + b.width / 2 - left)}px ${Math.round(b.top + b.height / 2 - top)}px`);
   }
 
   function positionToast() {
@@ -733,66 +898,156 @@
     return { videos: list, playingIndex: selectedIndex };
   }
 
-  function openMenuFor(entry) {
+  // Asks the page-world recorder (mse-tap.js) which network files this exact
+  // <video> is playing.  Synchronous; returns null where it is not available.
+  function queryElementStreams(video) {
+    let answer = null;
+    const onAnswer = (e) => { try { answer = JSON.parse(e.detail); } catch (err) {} };
+    try {
+      video.addEventListener("unv-streams-answer", onAnswer);
+      video.dispatchEvent(new CustomEvent("unv-streams-query", { bubbles: true, composed: true }));
+    } catch (e) {
+    } finally {
+      video.removeEventListener("unv-streams-answer", onAnswer);
+    }
+    return answer;
+  }
+
+  function buildInfo(entry) {
+    const target = entry.video;
+    return {
+      src: target.currentSrc || target.src || "",
+      duration: isFinite(target.duration) ? target.duration : 0,
+      width: target.videoWidth || 0,
+      height: target.videoHeight || 0,
+      pageUrl: location.href,
+      title: document.title,
+      pageVideos: describeVideosInFrame(target),
+      streams: queryElementStreams(target)
+    };
+  }
+
+  const OPTION_CACHE_MS = 6000;
+  let menuToken = 0;
+  let matchInfo = "none";   // exact | duration | none
+  let searching = false;    // still waiting for this video's stream to be detected
+  let lastListSig = "";
+
+  function requestOptions(entry) {
+    return new Promise((resolve) => {
+      let info;
+      try { info = buildInfo(entry); } catch (e) { info = { pageUrl: location.href, title: document.title }; }
+      try {
+        chrome.runtime.sendMessage({ action: "overlay_get_options", info }, (res) => {
+          if (chrome.runtime.lastError || !res) return resolve({ failed: true });
+          entry.optCache = { res, at: Date.now() };
+          resolve(res);
+        });
+      } catch (e) {
+        resolve({ failed: true }); // extension reloaded: this page's script is orphaned
+      }
+    });
+  }
+
+  function prefetchOptions(entry) {
+    if (!entry || entry.prefetching || (downloadingId && downloadingEntry === entry)) return;
+    if (entry.optCache && Date.now() - entry.optCache.at < OPTION_CACHE_MS) return;
+    entry.prefetching = requestOptions(entry).finally(() => { entry.prefetching = null; });
+  }
+
+  function applyResult(res) {
+    options = (res.options || []).filter((o) => o.audio !== "muted");
+    matchInfo = res.match || "none";
+    message = res.busy && (!downloadingId || downloadingId === EXTERNAL_ID)
+      ? { text: "A download from the extension popup is running in this tab. Its progress is shown in the popup and on the video's button." }
+      : null;
+  }
+
+  async function openMenuFor(entry) {
     if (!entry || !entry.video || !entry.video.isConnected) return;
     if (activeEntry && activeEntry !== entry) {
       activeEntry.trigger.setAttribute("aria-expanded", "false");
+      activeEntry.trigger.classList.remove("open");
     }
     ensurePortal();
     attachPortal();
     activeEntry = entry;
     menuOpen = true;
     entry.trigger.setAttribute("aria-expanded", "true");
+    entry.trigger.classList.add("open");
+    lastListSig = "";
 
-    if (downloadingId && downloadingEntry === entry) {
+    if (downloadingId && downloadingEntry === entry && downloadingId !== EXTERNAL_ID) {
       render();
       popover.classList.add("open");
       positionPopover();
       return;
     }
 
-    loading = true;
+    const token = ++menuToken;
     message = null;
-    options = [];
+    searching = false;
+    const cached = entry.optCache && Date.now() - entry.optCache.at < OPTION_CACHE_MS ? entry.optCache.res : null;
+    if (cached && (cached.options || []).length) {
+      loading = false;
+      applyResult(cached);
+    } else {
+      loading = true;
+      options = [];
+    }
     render();
     popover.classList.add("open");
     positionPopover();
 
-    const target = entry.video;
-    const info = {
-      src: target.currentSrc || target.src || "",
-      duration: isFinite(target.duration) ? target.duration : 0,
-      pageUrl: location.href,
-      title: document.title,
-      pageVideos: describeVideosInFrame(target)
-    };
-    chrome.runtime.sendMessage({ action: "overlay_get_options", info }, (res) => {
-      if (!menuOpen || activeEntry !== entry) return;
+    // Always confirm with a fresh answer (reusing a prefetch already in flight).
+    // Show whatever is found straight away; while it isn't tied to this exact
+    // video yet, keep refining for a few seconds instead of giving up.
+    let res = null;
+    let shownKey = "";
+    const stale = () => !menuOpen || activeEntry !== entry || token !== menuToken || !!downloadingId;
+    for (let attempt = 0; attempt < 9; attempt++) {
+      res = attempt === 0 && entry.prefetching ? await entry.prefetching : await requestOptions(entry);
+      if (stale()) return;
       loading = false;
-      if (chrome.runtime.lastError || !res) {
+      if (res.failed) {
+        searching = false;
+        options = [];
         message = { text: "The extension was updated or reloaded. Refresh this page and try again.", error: true };
-      } else {
-        options = (res.options || []).filter((o) => o.audio !== "muted");
-        if (res.busy) {
-          message = { text: "Another download is running in this tab. Its progress is shown on the button." };
-        } else if (!options.length) {
-          message = {
-            text: res.backendNeeded
-              ? "YouTube downloads use the local backend. Open the extension popup and click Start Backend."
-              : "No downloadable stream with audio found for this video yet. Let it play for a few seconds, then try again."
-          };
-        }
+        break;
       }
-      render();
-      positionPopover();
-    });
+      applyResult(res);
+      if (res.busy || res.backendNeeded || (options.length && (res.match === "exact" || attempt >= 5))) { searching = false; break; }
+      searching = !options.length;
+      const key = JSON.stringify([options.map((o) => [o.group, o.title, o.meta, o.size]), matchInfo, searching]);
+      if (key !== shownKey) {
+        shownKey = key;
+        render();
+        positionPopover();
+      }
+      await new Promise((r) => setTimeout(r, attempt < 3 ? 600 : 1000));
+      if (stale()) return;
+    }
+    if (!options.length && !message) {
+      searching = false;
+      message = {
+        text: res && res.backendNeeded
+          ? "YouTube downloads use the local backend. Open the extension popup and click Start Backend."
+          : "This video's stream hasn't loaded yet. Play it for a moment, then open this menu again."
+      };
+    }
+    searching = false;
+    render();
+    positionPopover();
   }
 
   function closeMenu() {
     menuOpen = false;
+    menuToken++;
+    searching = false;
     if (popover) popover.classList.remove("open");
     if (activeEntry && activeEntry.trigger) {
       activeEntry.trigger.setAttribute("aria-expanded", "false");
+      activeEntry.trigger.classList.remove("open");
     }
     if (hiddenPending) {
       hiddenPending = false;
@@ -821,37 +1076,97 @@
     return 0;
   }
 
+  function fmtDuration(sec) {
+    if (!isFinite(sec) || sec <= 0) return "";
+    const t = Math.round(sec);
+    const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), r = t % 60;
+    return h ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
+  }
+
+  function headerHtml() {
+    const v = activeEntry && activeEntry.video;
+    const w = v ? v.videoWidth : 0;
+    const h = v ? v.videoHeight : 0;
+    const dur = v ? fmtDuration(v.duration) : "";
+    const title = (document.title || siteKey).replace(/\s+/g, " ").trim() || siteKey;
+    const dims = w && h ? ` · <span class="num">${w}×${h}</span>` : "";
+    return `<div class="head">
+        <div class="thumb"><canvas width="88" height="88"></canvas>${dur ? `<span class="dur num">${dur}</span>` : ""}</div>
+        <div class="head-text">
+          <div class="h-title" title="${escapeHtml(title)}">${escapeHtml(title)}</div>
+          <div class="h-sub">${escapeHtml(contextLabel())}${dims}</div>
+        </div>
+        <button type="button" class="icon-btn" data-act="close" aria-label="Close download menu">${ICONS.close}</button>
+      </div>`;
+  }
+
+  // A still of the exact video the menu belongs to.  Drawing a cross-origin
+  // video into a canvas is allowed (only reading pixels back is not).
+  function drawThumb() {
+    const v = activeEntry && activeEntry.video;
+    const c = popover && popover.querySelector(".thumb canvas");
+    if (!v || !c || !v.videoWidth || !v.videoHeight) return;
+    try {
+      const ctx = c.getContext("2d");
+      const k = Math.max(c.width / v.videoWidth, c.height / v.videoHeight);
+      const sw = c.width / k, sh = c.height / k;
+      ctx.drawImage(v, (v.videoWidth - sw) / 2, (v.videoHeight - sh) / 2, sw, sh, 0, 0, c.width, c.height);
+      requestAnimationFrame(() => c.classList.add("ready"));
+    } catch (e) {}
+  }
+
+  function matchBadge(count) {
+    if (!count) return "";
+    if (matchInfo === "exact") return `<span class="match ok" title="These are the files this video is playing">${ICONS.check}This video</span>`;
+    if (matchInfo === "duration") return `<span class="match" title="Matched by the video's length">Matched by length</span>`;
+    return `<span class="match warn" title="Could not tell which video these belong to">Not sure which video</span>`;
+  }
+
+  function actHtml(isDl, done) {
+    if (isDl) {
+      const pct = Math.max(0, Math.min(100, (progress && progress.percentage) || 0));
+      const C = 56.549;
+      return `<svg class="pring" viewBox="0 0 24 24" aria-hidden="true"><circle class="t" cx="12" cy="12" r="9" fill="none" stroke-width="2.4"/><circle class="b" cx="12" cy="12" r="9" fill="none" stroke-width="2.4" stroke-dasharray="${C}" stroke-dashoffset="${(C - (pct / 100) * C).toFixed(2)}"/></svg>`;
+    }
+    return done ? ICONS.rowCheck : ICONS.rowDown;
+  }
+
   function render() {
     if (!popover) return;
     const visible = options.filter((o) => o.audio !== "muted");
     const groups = [...new Set(visible.map((o) => o.group))];
     const showActiveDownload = downloadingId && activeEntry === downloadingEntry;
+    const sig = visible.map((o) => `${o.group}|${o.title}|${o.meta}`).join("~");
+    const animateRows = sig !== lastListSig;
+    lastListSig = sig;
 
     let body = "";
-    if (loading) {
-      body = `<div class="msg"><div class="spinner"></div>Finding streams for this video…</div>`;
+    if (loading || (searching && !visible.length)) {
+      body = `<div class="skeleton" aria-hidden="true">${[0, 1].map((i) => `<div class="sk-row" style="--i:${i}"><div class="sk-lines"><div class="sk-a"></div><div class="sk-b"></div></div><div class="sk-c"></div></div>`).join("")}</div>
+        <div class="msg soft" role="status"><span class="dots">${searching ? "Finding this video's stream" : "Reading this video"}</span></div>`;
     } else if (message && !visible.length) {
-      body = `<div class="msg${message.error ? " error" : ""}">${escapeHtml(message.text)}</div>`;
+      body = `<div class="msg${message.error ? " error" : ""}" role="status">${message.error ? ICONS.alert : ""}<span>${escapeHtml(message.text)}</span></div>`;
     } else {
-      if (message) body += `<div class="msg${message.error ? " error" : ""}" style="padding-bottom:6px">${escapeHtml(message.text)}</div>`;
-      const showGroupHeads = groups.length > 1;
-      body += `<div class="label-row"><span class="micro">Available streams</span><span class="micro-right">${escapeHtml(groups.length === 1 ? groups[0] : "With audio")}</span></div>`;
-      body += `<div class="list">`;
+      if (message) body += `<div class="msg inline${message.error ? " error" : ""}">${escapeHtml(message.text)}</div>`;
+      body += `<div class="label-row"><span class="micro">${visible.length === 1 ? "Ready to save" : `${visible.length} options`}</span>${matchBadge(visible.length)}</div>`;
+      body += `<div class="list${animateRows ? " animate" : ""}">`;
+      let i = 0;
       for (const group of groups) {
-        if (showGroupHeads) body += `<div class="group">${escapeHtml(group)}</div>`;
+        if (groups.length > 1) body += `<div class="group">${escapeHtml(group)}</div>`;
         for (const opt of visible.filter((o) => o.group === group)) {
-          const busyOther = showActiveDownload && opt.id !== downloadingId;
-          body += `<button type="button" class="row${busyOther ? " dim" : ""}" data-id="${escapeHtml(opt.id)}"${downloadingId ? " disabled" : ""}>
+          const isDl = showActiveDownload && opt.id === downloadingId;
+          const done = doneIds.has(opt.id);
+          const best = i === 0 && visible.length > 1 && !isDl && !done;
+          body += `<button type="button" class="row${showActiveDownload && !isDl ? " dim" : ""}${isDl ? " active" : ""}${done ? " done" : ""}" data-id="${escapeHtml(opt.id)}" style="--i:${i}"${downloadingId ? " disabled" : ""}>
             <div class="fill" style="transform: scaleX(${rowFill(opt)})"></div>
-            <div class="body">
-              <div class="line"><span class="title">${escapeHtml(opt.title)}</span>${opt.badge ? `<span class="badge">${escapeHtml(opt.badge)}</span>` : ""}</div>
+            <div class="r-main">
+              <div class="line"><span class="title">${escapeHtml(opt.title)}</span>${opt.badge ? `<span class="badge">${escapeHtml(opt.badge)}</span>` : ""}${best ? `<span class="badge best">BEST</span>` : ""}</div>
               <span class="sub">${rowSub(opt)}</span>
             </div>
+            <span class="act" aria-hidden="true">${actHtml(isDl, done)}</span>
           </button>`;
+          i++;
         }
-      }
-      if (!visible.length) {
-        body += `<div class="msg">No downloadable stream with audio was found yet. Let the video play longer.</div>`;
       }
       body += `</div>`;
     }
@@ -860,28 +1175,51 @@
       ? `<button type="button" class="foot-btn" data-act="cancel">${ICONS.stop}<span>Cancel download</span></button>`
       : `<button type="button" class="foot-btn" data-act="hide">${ICONS.eyeOff}<span>${hiddenPending ? `Hidden on ${escapeHtml(siteKey)}` : `Hide button on ${escapeHtml(siteKey)}`}</span></button>`;
 
-    popover.innerHTML = `
-      <div class="head">
-        <div class="head-left"><h2>Download</h2><span class="pill">${escapeHtml(contextLabel())}</span></div>
-        <button type="button" class="icon-btn" data-act="close" aria-label="Close download menu">${ICONS.close}</button>
-      </div>
-      ${body}
+    popover.innerHTML = `${headerHtml()}${body}
       <div class="foot">${footLeft}${hiddenPending && !showActiveDownload ? `<button type="button" class="undo" data-act="undo">Undo</button>` : ""}</div>`;
+    drawThumb();
   }
 
-  // Updates just the downloading row and the ring (no full re-render, keeps transitions smooth).
+  // Updates the downloading row and the button in place (no re-render), so the
+  // progress animates smoothly.
   function updateProgressUi() {
     const pct = Math.max(0, Math.min(100, (progress && progress.percentage) || 0));
-    if (downloadingEntry) {
-      downloadingEntry.ringEl.classList.toggle("active", !!downloadingId);
-      downloadingEntry.ringCircle.setAttribute("stroke-dashoffset", (RING_C - (pct / 100) * RING_C).toFixed(3));
+    const e = downloadingEntry;
+    if (e && downloadingId) {
+      e.trigger.classList.remove("done");
+      e.trigger.classList.add("busy", "expanded");
+      e.trigger.classList.toggle("indeterminate", pct <= 0);
+      const shown = pct <= 0 ? 22 : pct;
+      e.ringCircle.setAttribute("stroke-dashoffset", (RING_C - (shown / 100) * RING_C).toFixed(3));
+      setTriggerLabel(e, progress && progress.status === "muxing" ? "Merging" : `${Math.round(pct)}%`);
     }
     if (!menuOpen || !downloadingId || activeEntry !== downloadingEntry || !popover) return;
     const row = popover.querySelector(`.row[data-id="${CSS.escape(downloadingId)}"]`);
     if (!row) return;
     const opt = options.find((o) => o.id === downloadingId);
     row.querySelector(".fill").style.transform = `scaleX(${pct / 100})`;
+    const bar = row.querySelector(".pring .b");
+    if (bar) bar.setAttribute("stroke-dashoffset", (56.549 - (pct / 100) * 56.549).toFixed(2));
     if (opt) row.querySelector(".sub").innerHTML = rowSub(opt);
+  }
+
+  // Returns the button to rest; on success it briefly shows a drawn check.
+  function finishTrigger(entry, ok) {
+    if (!entry) return;
+    entry.trigger.classList.remove("busy", "indeterminate");
+    entry.ringCircle.setAttribute("stroke-dashoffset", RING_C.toFixed(3));
+    clearTimeout(entry.doneTimer);
+    if (ok) {
+      entry.trigger.classList.add("done", "expanded");
+      setTriggerLabel(entry, "Saved");
+      entry.doneTimer = setTimeout(() => {
+        entry.trigger.classList.remove("done", "expanded");
+        setTriggerLabel(entry, "Download");
+      }, 2600);
+    } else {
+      entry.trigger.classList.remove("expanded", "done");
+      setTriggerLabel(entry, "Download");
+    }
   }
 
   function onPopoverClick(e) {
@@ -938,7 +1276,7 @@
         downloadingId = null;
         progress = null;
         message = { text: err, error: true };
-        updateProgressUi();
+        finishTrigger(downloadingEntry, false);
         downloadingEntry = null;
         render();
       }
@@ -949,7 +1287,7 @@
     chrome.runtime.sendMessage({ action: "overlay_cancel_download" }, () => void chrome.runtime.lastError);
     downloadingId = null;
     progress = null;
-    updateProgressUi();
+    finishTrigger(downloadingEntry, false);
     downloadingEntry = null;
     render();
     showToast("Download cancelled");
@@ -958,33 +1296,98 @@
   function showToast(text, kind = "ok") {
     ensurePortal();
     attachPortal();
-    toastEl.innerHTML = `${kind === "error" ? ICONS.alert : ICONS.check}<span>${escapeHtml(text)}</span>`;
+    toastEl.classList.remove("show");
+    toastEl.innerHTML = `${kind === "error" ? ICONS.alert : ICONS.toastCheck}<span>${escapeHtml(text)}</span>`;
     positionToast();
+    void toastEl.offsetWidth; // restart the entrance animation
     toastEl.classList.add("show");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
   }
 
+  // ------------------------------------------------ downloads started elsewhere
+  // A download started from the extension popup is announced to every frame
+  // with the addresses being saved; the button sitting on that video shows it.
+  const EXTERNAL_ID = "__popup_download__";
+  const RANGE_PARAMS = ["bytestart", "byteend", "range", "rn", "obufp", "index", "sq"];
+  const normUrl = (u) => {
+    try { const x = new URL(u, location.href); RANGE_PARAMS.forEach((k) => x.searchParams.delete(k)); x.hash = ""; return x.href; }
+    catch (e) { return String(u || ""); }
+  };
+  const assetOf = (u) => {
+    try {
+      const efg = new URL(u).searchParams.get("efg");
+      if (!efg) return null;
+      let b = efg.replace(/-/g, "+").replace(/_/g, "/");
+      while (b.length % 4) b += "=";
+      const d = JSON.parse(atob(b));
+      return d.xpv_asset_id != null ? String(d.xpv_asset_id) : (d.video_id != null ? String(d.video_id) : null);
+    } catch (e) { return null; }
+  };
+  const dirOf = (u) => { try { const x = new URL(u); return x.origin + x.pathname.replace(/[^/]*$/, ""); } catch (e) { return ""; } };
+
+  function entryForMedia(media) {
+    if (!media) return null;
+    const want = [media.url, media.videoUrl, media.audioUrl].filter(Boolean);
+    if (!want.length) return null;
+    const wantUrls = new Set(want.map(normUrl));
+    const wantAssets = new Set(want.map(assetOf).filter(Boolean));
+    const wantDirs = new Set(want.filter((u) => /\.m3u8(\?|$)/i.test(u)).map(dirOf));
+    const live = [...entries.values()].filter((e) => e.video && e.video.isConnected);
+    let byAsset = null, byDir = null;
+    for (const e of live) {
+      const s = queryElementStreams(e.video);
+      const urls = [e.video.currentSrc || e.video.src || "", ...((s && s.tracks) || []).flatMap((t) => t.urls || [])].filter((u) => /^https?:/i.test(u));
+      if (urls.some((u) => wantUrls.has(normUrl(u)))) return e;
+      if (!byAsset && wantAssets.size && urls.some((u) => wantAssets.has(assetOf(u)))) byAsset = e;
+      if (!byDir && wantDirs.size && urls.some((u) => [...wantDirs].some((d) => d && u.startsWith(d.replace(/[^/]*\/$/, ""))))) byDir = e;
+    }
+    if (byAsset || byDir) return byAsset || byDir;
+    // A page with a single video (top frame only): that's the one.
+    return window === window.top && live.length === 1 ? live[0] : null;
+  }
+
+  function attachExternalDownload(msg) {
+    if (downloadingId) return downloadingId === EXTERNAL_ID;
+    const entry = entryForMedia(msg.media);
+    if (!entry) return false;
+    downloadingId = EXTERNAL_ID;
+    downloadingEntry = entry;
+    externalTitle = msg.title || "";
+    positionEntry(entry);
+    setEntryVisible(entry, true);
+    return true;
+  }
+  let externalTitle = "";
+
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg.action === "overlay_download_progress") {
+      if (msg.external && !attachExternalDownload(msg)) return;
       if (!downloadingId) return;
       progress = msg.progress || progress;
       updateProgressUi();
     } else if (msg.action === "overlay_download_complete") {
-      if (downloadingId) doneIds.add(downloadingId);
+      if (msg.external && downloadingId !== EXTERNAL_ID) return; // not this frame's video
+      if (!downloadingId) return;
+      const external = downloadingId === EXTERNAL_ID;
+      if (!external) doneIds.add(downloadingId);
       const opt = options.find((o) => o.id === downloadingId);
       downloadingId = null;
       progress = null;
-      updateProgressUi();
+      finishTrigger(downloadingEntry, true);
       downloadingEntry = null;
       if (menuOpen) render();
-      showToast(opt ? `Saved ${opt.title}${opt.size ? ` (${opt.size})` : ""}` : "Saved to Downloads");
+      const name = opt ? `${opt.title}${opt.size ? ` · ${opt.size}` : ""}` : (external && externalTitle ? externalTitle : "");
+      showToast(name ? `Saved ${name}` : "Saved to Downloads");
+      externalTitle = "";
     } else if (msg.action === "overlay_download_error") {
+      if (msg.external && downloadingId !== EXTERNAL_ID) return;
       if (!downloadingId) return;
       downloadingId = null;
       progress = null;
-      updateProgressUi();
+      finishTrigger(downloadingEntry, false);
       downloadingEntry = null;
+      externalTitle = "";
       if (menuOpen) {
         message = { text: msg.error || "Download failed.", error: true };
         render();
